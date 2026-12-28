@@ -65,6 +65,12 @@ import type {Admission,
   RevokeTokensResult,
   LoginLocks,
   LockEventSummary,
+  // T1.3：品牌与主题（白标）
+  BrandConfig,
+  BrandPackage,
+  BrandPreview,
+  BrandUpdateCmd,
+  BrandUpdateResult,
 } from './types'
 
 // --- auth ---
@@ -809,4 +815,38 @@ export function platformLockEventsExport(
   } = {},
 ) {
   return download('/platform/auth/lock-events/export', params as Record<string, unknown>)
+}
+
+// --- T1.3：品牌与主题（白标） ---
+// 五个函数一律走 request<T>({ method, url })；isPlatformUrl() 判的是 url.startsWith('/platform/')，
+// 所以平台三个端点自动进平台 token 仓，租户两个端点自动进租户 token 仓，无需改 http.ts。
+
+/**
+ * 登录页品牌预取（匿名，不带 token）：租户不存在 / 停用 / 无品牌包都回同一份默认包，
+ * 响应字段集合恒定、不回显 tenantCode——前端不做存在性判断。
+ */
+export function brandBootstrap(tenantCode: string) {
+  return request<BrandPackage>({ method: 'GET', url: '/brand/bootstrap', params: { tenantCode } })
+}
+
+/** 登录后读取当前租户品牌包：tenantId 由服务端从 token 取，**不传任何租户参数**。 */
+export function getBrand() {
+  return request<BrandPackage>({ method: 'GET', url: '/brand' })
+}
+
+/** 平台侧读取某租户的品牌配置（含 contrastPassed / status / updatedBy，租户与匿名响应里没有）。 */
+export function platformGetBrand(id: number) {
+  return request<BrandConfig>({ method: 'GET', url: `/platform/tenants/${id}/brand` })
+}
+
+export function platformUpdateBrand(id: number, cmd: BrandUpdateCmd) {
+  return request<BrandUpdateResult>({ method: 'PUT', url: `/platform/tenants/${id}/brand`, data: cmd })
+}
+
+/**
+ * 只读预演：不写库、不写审计、不 bump 代际号；与 PUT 共用同一份校验结论，
+ * 所以预览拿到的 validation 与保存后返回的 validation 逐字段相等。
+ */
+export function platformPreviewBrand(id: number, cmd: BrandUpdateCmd) {
+  return request<BrandPreview>({ method: 'POST', url: `/platform/tenants/${id}/brand/preview`, data: cmd })
 }

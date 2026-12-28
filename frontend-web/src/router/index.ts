@@ -2,6 +2,7 @@ import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
 import { usePlatformStore } from '../stores/platform'
+import { useBrandStore } from '../stores/brand'
 
 const routes: RouteRecordRaw[] = [
   {
@@ -149,7 +150,9 @@ router.beforeEach((to) => {
 
 router.afterEach((to) => {
   const meta = to.meta as { title?: string }
-  document.title = meta.title ? `${meta.title} · 养老康养 SaaS` : '养老康养 SaaS'
+  // T1.4：title 跟随品牌包，不再写死「养老康养 SaaS」；favicon 与包变更时的 title 由 applyMeta() 负责。
+  const brand = useBrandStore()
+  document.title = meta.title ? `${meta.title} · ${brand.name}` : brand.name
 })
 
 export default router

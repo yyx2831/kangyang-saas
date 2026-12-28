@@ -1,4 +1,6 @@
-# v5.60 全链回归：15 组（末组 bills-smoke 是 L2 月度账单纵切，跨实例幂等用例在 38081 不在线时自动跳过）。
+# v5.62 全链回归：16 组（末组 brand-smoke 是 T1 白标纵切：匿名 bootstrap / 租户 GET / 平台 GET+PUT+preview /
+#   对比度回退 / 跨租户负向 / 直改库等价；B7 打 80 次 burst 后要等一次 60s 限流窗口，所以这组比别组长约 1 分钟）。
+# v5.60 的末组 bills-smoke 是 L2 月度账单纵切，跨实例幂等用例在 38081 不在线时自动跳过。
 # v5.3 全链回归：14 组。本版 account-org 组新增 C114–C126「跨实例等价证明」——直接改库绕过所有 API，
 # 分别验证 perm / entitlement / version 三个代际号：不 bump 时代理进程照旧吃缓存，一 bump 就立刻重算
 # （等价于「另一个实例改完库、本实例没收到通知」）；并顺手把 A8 的床位统计改成分页拉全
@@ -26,7 +28,8 @@ $groups = @(
     'l1d-elder-org-smoke.ps1',
     'scope-detail-smoke.ps1',
     'platform-smoke.ps1',
-    'bills-smoke.ps1'
+    'bills-smoke.ps1',
+    'brand-smoke.ps1'
 )
 $total = 0
 $bad = 0

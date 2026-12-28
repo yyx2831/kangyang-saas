@@ -1220,3 +1220,87 @@ export interface BillSummary {
   byCareLevel: BillSummaryLevel[]
   hint: string
 }
+
+// --- T1.3：品牌与主题（白标），与 docs/contracts/brand-theme.yaml 一一对应 ---
+
+export interface BrandColors {
+  primary: string
+  onPrimary: string
+  light3: string
+  light5: string
+  light7: string
+  light8: string
+  light9: string
+  dark2: string
+  semantic?: Record<string, string>
+}
+
+export type BrandPreset = 'WARM_DAWN' | 'BAMBOO' | 'OCEAN' | 'HIGH_CONTRAST' | 'MIDNIGHT' | 'CUSTOM'
+
+export interface BrandCssVars {
+  preset?: BrandPreset
+  radius?: 'SMALL' | 'MEDIUM' | 'LARGE'
+  density?: 'COMPACT' | 'COMFORT' | 'LOOSE'
+  fontScale?: 'NORMAL' | 'LARGE' | 'XLARGE'
+  fontFamily?: 'SYSTEM' | 'SERIF' | 'ROUNDED'
+  shadow?: 'FLAT' | 'SOFT' | 'GLASS'
+  motion?: 'OFF' | 'REDUCED' | 'FULL'
+  glass?: boolean
+  loginLayout?: 'SPLIT' | 'CENTER' | 'FULLSCREEN' | 'BRAND_WALL'
+  sidebarStyle?: 'SOLID' | 'GLASS' | 'THIN_LINE'
+  darkMode?: 'LIGHT' | 'DARK' | 'AUTO'
+}
+
+export interface BrandLogin {
+  welcomeText?: string
+  subtitle?: string
+  backgroundUrl?: string | null
+  illustrationUrl?: string | null
+}
+
+/** 匿名 bootstrap 与登录后 GET /brand 的唯一响应体，字段集合恒定 */
+export interface BrandPackage {
+  platformName: string
+  logoUrl?: string | null
+  faviconUrl?: string | null
+  colors: BrandColors
+  cssVars: BrandCssVars
+  login: BrandLogin
+  themeVersion: number
+}
+
+export interface BrandValidation {
+  contrastRatio: number
+  passed: boolean
+  fallbackApplied: boolean
+  warnings: string[]
+}
+
+/** 平台侧配置视图 = 白标包 + 内部状态（不出现在租户 / 匿名响应里） */
+export interface BrandConfig extends BrandPackage {
+  contrastPassed: boolean
+  status: number
+  updatedBy?: number | null
+  updatedAt?: string | null
+}
+
+export interface BrandUpdateCmd {
+  platformName: string
+  logoUrl?: string | null
+  faviconUrl?: string | null
+  colors: { primary: string }
+  cssVars?: BrandCssVars
+  login?: BrandLogin
+}
+
+export interface BrandPreview {
+  package: BrandPackage
+  validation: BrandValidation
+  note: string
+}
+
+export interface BrandUpdateResult {
+  config: BrandConfig
+  validation: BrandValidation
+  note: string
+}

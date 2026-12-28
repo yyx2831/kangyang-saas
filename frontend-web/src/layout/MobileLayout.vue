@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
+import { useBrandStore } from '../stores/brand'
 
 const auth = useAuthStore()
+const brand = useBrandStore()
 const router = useRouter()
 
 function logout() {
@@ -15,7 +17,8 @@ function logout() {
   <div class="m-shell">
     <header class="m-head">
       <div class="m-head-left">
-        <span class="m-dot" />
+        <img v-if="brand.logo" :src="brand.logo" class="m-logo" alt="" />
+        <span v-else class="m-dot" />
         <span class="m-title">护理工作台</span>
       </div>
       <div class="m-head-right">
@@ -29,7 +32,7 @@ function logout() {
     </main>
 
     <footer class="m-foot">
-      <span>养老康养 SaaS · 执行端</span>
+      <span>{{ brand.name }} · 执行端</span>
     </footer>
   </div>
 </template>
@@ -67,6 +70,12 @@ function logout() {
   height: 9px;
   border-radius: 50%;
   background: var(--ky-brand);
+}
+
+.m-logo {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
 }
 
 .m-title {

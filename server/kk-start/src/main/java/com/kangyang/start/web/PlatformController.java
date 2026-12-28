@@ -7,6 +7,7 @@ import com.kangyang.core.subscription.SubscriptionSweeper;
 import com.kangyang.core.web.ApiResult;
 import com.kangyang.core.web.ErrorCode;
 import com.kangyang.core.web.PageResult;
+import com.kangyang.start.service.BrandService;
 import com.kangyang.start.service.PlatformAuthService;
 import com.kangyang.start.service.PlatformLockEventService;
 import com.kangyang.start.service.PlatformTenantService;
@@ -47,17 +48,20 @@ public class PlatformController {
     private final PlatformLockEventService platformLockEventService;
     private final SubscriptionSweeper subscriptionSweeper;
     private final LoginGuard loginGuard;
+    private final BrandService brandService;
 
     public PlatformController(PlatformAuthService platformAuthService,
                               PlatformTenantService platformTenantService,
                               PlatformLockEventService platformLockEventService,
                               SubscriptionSweeper subscriptionSweeper,
-                              LoginGuard loginGuard) {
+                              LoginGuard loginGuard,
+                              BrandService brandService) {
         this.platformAuthService = platformAuthService;
         this.platformTenantService = platformTenantService;
         this.platformLockEventService = platformLockEventService;
         this.subscriptionSweeper = subscriptionSweeper;
         this.loginGuard = loginGuard;
+        this.brandService = brandService;
     }
 
     @PostMapping("/auth/login")
@@ -312,6 +316,39 @@ public class PlatformController {
     @Audit(action = "platform.maintenance.sweep", module = "platform", resourceType = "subscription")
     public ApiResult<SubscriptionSweeper.Report> sweepSubscriptions() {
         return ApiResult.ok(subscriptionSweeper.sweep());
+    }
+
+    /**
+     * 平台侧读取租户品牌配置（T1.2）：白标包 + 内部状态（contrastPassed / status / updatedBy / updatedAt）。
+     * 只读、不写审计；租户不存在回 40400。
+     */
+    @GetMapping("/tenants/{id}/brand")
+    public ApiResult<BrandService.BrandConfig> brand(@PathVariable long id) {
+        return ApiResult.ok(brandService.configOf(id));
+    }
+
+    /**
+     * 平台侧保存品牌配置（T1.2）：一次事务内写活跃行 + 回写对比度结论 + {@code bump(tenantId, "brand")}。
+     *
+     * <p>{@code skipOnError = true}：请求体是运营与攻击者都能无限制造的输入，校验失败（40001）也留痕的话
+     * 等于给这条端点一个免费写放大（v5.7 结论）。成功才留痕，{@code resource_id} 落租户 id。</p>
+     */
+    @PutMapping("/tenants/{id}/brand")
+    @Audit(action = "platform.tenant.brand.update", module = "platform", resourceType = "tenant",
+            resourceIdArg = 0, skipOnError = true)
+    public ApiResult<BrandService.BrandUpdateResult> updateBrand(@PathVariable long id,
+                                                                 @RequestBody BrandService.BrandUpdateCmd cmd) {
+        return ApiResult.ok(brandService.update(id, cmd));
+    }
+
+    /**
+     * 品牌配置只读预演（T1.2）：与 PUT 共用同一份 validate + derive，
+     * 不写库、不写审计、不 bump 代际号、不改 themeVersion（守 v5.1「预演与真换档不能两套账」）。
+     */
+    @PostMapping("/tenants/{id}/brand/preview")
+    public ApiResult<Map<String, Object>> previewBrand(@PathVariable long id,
+                                                       @RequestBody BrandService.BrandUpdateCmd cmd) {
+        return ApiResult.ok(brandService.preview(id, cmd));
     }
 
     public record LoginCmd(String username, String password) {

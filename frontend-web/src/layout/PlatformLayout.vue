@@ -26,6 +26,7 @@ async function logout() {
 <template>
   <el-container class="ky-shell">
     <el-aside width="208px" class="ky-aside">
+      <!-- 平台通道不消费租户品牌包：登录后由 stores/platform.ts 调 brand.clear() 回落固定主题（设计稿 §3.4） -->
       <div class="ky-brand">
         <span class="ky-brand-dot ky-brand-dot--platform" />
         平台运营台

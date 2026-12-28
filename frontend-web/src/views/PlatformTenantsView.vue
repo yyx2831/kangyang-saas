@@ -5,17 +5,24 @@ import type { FormInstance, FormRules } from 'element-plus'
 import {
   platformCreateTenant,
   platformDeleteOverride,
+  platformGetBrand,
   platformListFeatures,
   platformListPlans,
   platformListTenants,
   platformTenantEntitlements,
   platformTenantPlanImpact,
+  platformPreviewBrand,
+  platformUpdateBrand,
   platformUpdateSubscription,
   platformUpdateTenantStatus,
   platformUpsertOverride,
 } from '../api'
 import { ApiError } from '../api/http'
 import type {
+  BrandConfig,
+  BrandCssVars,
+  BrandPreview,
+  BrandUpdateCmd,
   FeatureRow,
   OverrideUpsertPayload,
   PlanImpact,
@@ -453,6 +460,135 @@ async function removeOverride(o: TenantOverride) {
   }
 }
 
+// --- 品牌配置（T1.4）：改名称/主色/登录页文案，保存后各端「下一个请求」即生效，不发版不会话 ---
+const brandVisible = ref(false)
+const brandLoading = ref(false)
+const brandSaving = ref(false)
+const brandPreviewing = ref(false)
+const brandTenant = ref<TenantRow | null>(null)
+const brandCfg = ref<BrandConfig | null>(null)
+const brandPreview = ref<BrandPreview | null>(null)
+const brandPrimary = ref('#2F6FED')
+const brandName = ref('')
+const brandWelcome = ref('')
+const brandSubtitle = ref('')
+const brandPreset = ref<NonNullable<BrandCssVars['preset']>>('WARM_DAWN')
+const brandDarkMode = ref<NonNullable<BrandCssVars['darkMode']>>('LIGHT')
+const brandLogoUrl = ref('')
+const brandFaviconUrl = ref('')
+/** 主色对白底的比值由服务端按 WCAG 公式算，前端只展示结论、不复算——同一件事不能有两套账 */
+const PRIMARY_FLOOR = 4.5
+const BRAND_PRESETS: { label: string; value: NonNullable<BrandCssVars['preset']> }[] = [
+  { label: '暖阳（默认）', value: 'WARM_DAWN' },
+  { label: '竹青', value: 'BAMBOO' },
+  { label: '海蓝', value: 'OCEAN' },
+  { label: '高对比', value: 'HIGH_CONTRAST' },
+  { label: '午夜', value: 'MIDNIGHT' },
+  { label: '自定义', value: 'CUSTOM' },
+]
+const brandRatioText = computed(() => {
+  const v = brandPreview.value?.validation
+  if (!v) return '未预览'
+  return `${v.contrastRatio.toFixed(2)}:1（底线 ${PRIMARY_FLOOR}:1）`
+})
+
+async function openBrand(row: TenantRow) {
+  brandTenant.value = row
+  brandVisible.value = true
+  brandPreview.value = null
+  brandLoading.value = true
+  try {
+    const cfg = await platformGetBrand(row.id)
+    brandCfg.value = cfg
+    brandName.value = cfg.platformName
+    brandPrimary.value = cfg.colors.primary
+    brandLogoUrl.value = cfg.logoUrl ?? ''
+    brandFaviconUrl.value = cfg.faviconUrl ?? ''
+    brandWelcome.value = cfg.login.welcomeText ?? ''
+    brandSubtitle.value = cfg.login.subtitle ?? ''
+    brandPreset.value = cfg.cssVars.preset ?? 'WARM_DAWN'
+    brandDarkMode.value = cfg.cssVars.darkMode ?? 'LIGHT'
+  } catch (e) {
+    ElMessage.error((e as ApiError).message)
+  } finally {
+    brandLoading.value = false
+  }
+}
+
+function brandCommand(): BrandUpdateCmd {
+  const cfg = brandCfg.value
+  const base: BrandUpdateCmd = {
+    platformName: brandName.value.trim(),
+    colors: { primary: brandPrimary.value },
+    logoUrl: brandLogoUrl.value.trim() || null,
+    faviconUrl: brandFaviconUrl.value.trim() || null,
+    cssVars: { ...(cfg?.cssVars ?? {}), preset: brandPreset.value, darkMode: brandDarkMode.value },
+    login: { ...(cfg?.login ?? {}), welcomeText: brandWelcome.value.trim(), subtitle: brandSubtitle.value.trim() },
+  }
+  return base
+}
+
+/** 取色器可能回 null（清空），此时保留原值——主色不允许被“清空”成空串 */
+function onPrimaryPick(v: string | null) {
+  if (v) brandPrimary.value = v.toUpperCase()
+}
+
+/** 前端只挡「明显填错」（空名称、非 hex）；对比度这类服务端裁决的一律不在这里预判 */
+function brandGuard(): BrandUpdateCmd | null {
+  const cmd = brandCommand()
+  if (!cmd.platformName) {
+    ElMessage.warning('平台名称不能为空')
+    return null
+  }
+  if (!/^#[0-9A-Fa-f]{6}$/.test(brandPrimary.value)) {
+    ElMessage.warning('主色要写成 #RRGGBB 六位十六进制')
+    return null
+  }
+  return cmd
+}
+
+async function runPreview() {
+  const id = brandTenant.value?.id
+  if (!id) return
+  const cmd = brandGuard()
+  if (!cmd) return
+  brandPreviewing.value = true
+  try {
+    brandPreview.value = await platformPreviewBrand(id, cmd)
+  } catch (e) {
+    ElMessage.error((e as ApiError).message)
+  } finally {
+    brandPreviewing.value = false
+  }
+}
+
+async function saveBrand() {
+  const id = brandTenant.value?.id
+  if (!id) return
+  const cmd = brandGuard()
+  if (!cmd) return
+  brandSaving.value = true
+  try {
+    const res = await platformUpdateBrand(id, cmd)
+    brandCfg.value = res.config
+    brandName.value = res.config.platformName
+    brandPrimary.value = res.config.colors.primary
+    brandLogoUrl.value = res.config.logoUrl ?? ''
+    brandFaviconUrl.value = res.config.faviconUrl ?? ''
+    brandWelcome.value = res.config.login.welcomeText ?? ''
+    brandSubtitle.value = res.config.login.subtitle ?? ''
+    brandPreset.value = res.config.cssVars.preset ?? 'WARM_DAWN'
+    brandDarkMode.value = res.config.cssVars.darkMode ?? 'LIGHT'
+    brandPreview.value = { package: res.config, validation: res.validation, note: res.note }
+    const tail = res.validation.fallbackApplied ? '；主色对比度不足，服务端已回退到上一合规色' : ''
+    ElMessage.success(`已保存（版本 ${res.config.themeVersion}）${tail}；各端下一个请求即生效`)
+  } catch (e) {
+    ElMessage.error((e as ApiError).message)
+  } finally {
+    brandSaving.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -522,9 +658,10 @@ onMounted(load)
         <el-table-column prop="remark" label="备注" min-width="120">
           <template #default="{ row }">{{ row.remark || '—' }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="270">
+        <el-table-column label="操作" width="330">
           <template #default="{ row }">
             <el-button text type="primary" @click="openEntitlements(row)">套餐/权益</el-button>
+            <el-button text type="primary" @click="openBrand(row)">品牌</el-button>
             <el-button
               v-if="row.status !== 1"
               text
@@ -913,6 +1050,81 @@ onMounted(load)
         <el-button type="primary" @click="entVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="brandVisible"
+      :title="brandTenant ? `品牌配置 · ${brandTenant.name}` : '品牌配置'"
+      width="min(720px, 92vw)"
+      @closed="brandPreview = null"
+    >
+      <div v-loading="brandLoading">
+        <p class="ky-brand-note">
+          保存后各端（登录页 / PC 工作台 / 移动端）在<b>下一个请求</b>就换上新品牌，不发版、不用重新登录。
+          主色对比度由服务端按 WCAG 算：低于 4.5:1 不会拒绝保存，而是自动回退到上一个合规主色并留审计。
+        </p>
+
+        <div class="ky-brand-preview">
+          <span class="ky-brand-swatch" :style="{ backgroundColor: brandPrimary }" />
+          <span class="ky-brand-preview-name">{{ brandName || '（未填名称）' }}</span>
+          <span class="ky-brand-preview-meta">
+            版本 {{ brandCfg?.themeVersion ?? 0 }} ·
+            {{ brandCfg?.contrastPassed ? '当前配置对比度达标' : '当前配置对比度未达标' }}
+            <template v-if="brandCfg?.updatedAt"> · 最近更新 {{ brandCfg.updatedAt }}</template>
+          </span>
+        </div>
+
+        <el-form label-width="104px" class="ky-brand-form">
+          <el-form-item label="平台名称" required>
+            <el-input v-model="brandName" maxlength="40" show-word-limit placeholder="例如 康养 SaaS / 和园康养" />
+          </el-form-item>
+          <el-form-item label="主色">
+            <div class="ky-brand-color-row">
+              <el-color-picker :model-value="brandPrimary" @update:model-value="onPrimaryPick" />
+              <el-input v-model="brandPrimary" class="ky-brand-hex" maxlength="7" placeholder="#2F6FED" />
+              <span class="ky-brand-hint">其余 7 个色阶（light3…dark2）由服务端派生，不手填</span>
+            </div>
+          </el-form-item>
+          <el-form-item label="主题预设">
+            <el-select v-model="brandPreset" class="ky-brand-select">
+              <el-option v-for="p in BRAND_PRESETS" :key="p.value" :label="p.label" :value="p.value" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="配色模式">
+            <el-select v-model="brandDarkMode" class="ky-brand-select">
+              <el-option label="浅色" value="LIGHT" />
+              <el-option label="深色" value="DARK" />
+              <el-option label="跟随系统" value="AUTO" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="Logo 地址">
+            <el-input v-model="brandLogoUrl" placeholder="站内相对路径 /static/… 或 https 地址；留空则只用名称" />
+          </el-form-item>
+          <el-form-item label="登录欢迎语">
+            <el-input v-model="brandWelcome" maxlength="40" placeholder="欢迎登录" />
+          </el-form-item>
+          <el-form-item label="登录副标题">
+            <el-input v-model="brandSubtitle" maxlength="60" placeholder="例如 和园养老 · 护理管理平台" />
+          </el-form-item>
+        </el-form>
+
+        <div class="ky-brand-check">
+          <el-button :loading="brandPreviewing" @click="runPreview">预览对比度</el-button>
+          <span class="ky-brand-ratio">主色对白底 {{ brandRatioText }}</span>
+          <el-tag v-if="brandPreview" :type="brandPreview.validation.passed ? 'success' : 'warning'" size="small">
+            {{ brandPreview.validation.passed ? '达标' : '未达标' }}
+          </el-tag>
+          <el-tag v-if="brandPreview?.validation.fallbackApplied" type="warning" size="small">保存会回退主色</el-tag>
+        </div>
+        <ul v-if="brandPreview?.validation.warnings?.length" class="ky-brand-warn">
+          <li v-for="w in brandPreview.validation.warnings" :key="w">{{ w }}</li>
+        </ul>
+        <p v-if="brandPreview" class="ky-brand-note ky-brand-note-weaker">{{ brandPreview.note }}</p>
+      </div>
+      <template #footer>
+        <el-button @click="brandVisible = false">关闭</el-button>
+        <el-button type="primary" :loading="brandSaving" @click="saveBrand">保存并立即生效</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -960,5 +1172,89 @@ onMounted(load)
   font-size: 13px;
   color: var(--el-color-danger);
   line-height: 1.5;
+}
+
+/* --- 品牌配置弹窗（T1.4）：只做呈现，颜色/对比度结论一律来自服务端 --- */
+.ky-brand-note {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--el-text-color-regular);
+}
+
+.ky-brand-note-weaker {
+  margin: 8px 0 0;
+  color: var(--el-text-color-secondary);
+}
+
+.ky-brand-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  background: var(--el-fill-color-lighter);
+}
+
+.ky-brand-swatch {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12);
+}
+
+.ky-brand-preview-name {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.ky-brand-preview-meta {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.ky-brand-color-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ky-brand-hex {
+  width: 120px;
+}
+
+.ky-brand-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.ky-brand-select {
+  width: 200px;
+}
+
+.ky-brand-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.ky-brand-ratio {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+
+.ky-brand-warn {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #b26a00;
 }
 </style>

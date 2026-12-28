@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { onUnmounted, reactive, ref } from 'vue'
+import { onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
 import { ApiError } from '../api/http'
+import { brandBootstrap } from '../api'
+import { useBrandStore, LAST_TENANT_KEY } from '../stores/brand'
 
 const auth = useAuthStore()
+const brand = useBrandStore()
 const router = useRouter()
 const route = useRoute()
 
@@ -15,10 +18,30 @@ const lockLeft = ref(0)
 let lockTimer: number | undefined
 
 const form = reactive({
-  tenantCode: 'DEMO',
+  tenantCode: localStorage.getItem(LAST_TENANT_KEY) || 'DEMO',
   username: 'admin',
   password: '',
 })
+
+// T1.4：输完 tenantCode 即预取品牌包（300ms 防抖、不写缓存、失败静默）；
+// submit() 的登录逻辑与 429 锁定倒计时一行不改。
+let prefetchTimer: number | undefined
+watch(
+  () => form.tenantCode,
+  (code) => {
+    if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
+    const c = code.trim()
+    if (!c) return
+    prefetchTimer = window.setTimeout(() => {
+      brandBootstrap(c)
+        .then((pkg) => brand.apply(pkg, false))
+        .catch(() => {
+          // 静默：拿不到就用兜底默认包，绝不据此处提示「租户不存在」
+        })
+    }, 300)
+  },
+  { immediate: true },
+)
 
 function startCountdown(seconds: number) {
   lockLeft.value = Math.max(1, Math.floor(seconds))
@@ -34,6 +57,7 @@ function startCountdown(seconds: number) {
 
 onUnmounted(() => {
   if (lockTimer !== undefined) window.clearInterval(lockTimer)
+  if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
 })
 
 async function submit() {
@@ -72,8 +96,8 @@ async function submit() {
 <template>
   <div class="ky-login">
     <div class="ky-login-card">
-      <h1 class="ky-login-title">养老康养 SaaS</h1>
-      <p class="ky-muted ky-login-sub">后台管理 · L0 内核</p>
+      <h1 class="ky-login-title">{{ brand.name }}</h1>
+      <p class="ky-muted ky-login-sub">{{ brand.login.subtitle || '后台管理 · L0 内核' }}</p>
 
       <el-alert
         v-if="lockLeft > 0"
@@ -130,20 +154,23 @@ async function submit() {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(160deg, #eef3ff 0%, #f7f9fc 60%, #fff 100%);
+  /* 底色/卡片色都走品牌 token：暗色模式下不能留白底，否则浅色标题压白卡几乎看不见 */
+  background: var(--ky-bg);
 }
 
 .ky-login-card {
   width: 400px;
-  background: #fff;
+  background: var(--ky-card);
+  color: var(--ky-ink);
   border-radius: 14px;
   padding: 28px 28px 22px;
-  box-shadow: 0 8px 30px rgba(31, 39, 51, 0.1);
+  box-shadow: var(--ky-shadow);
 }
 
 .ky-login-title {
   margin: 0;
   font-size: 22px;
+  color: var(--ky-ink);
 }
 
 .ky-login-sub {

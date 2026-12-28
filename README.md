@@ -1,4 +1,4 @@
-# 养老康养 SaaS · 数据库迁移（L0 + L1a + L1b + L1c + L1d + 平台平面 + L2 账单与汇总 · v5.61）
+# 养老康养 SaaS · 数据库迁移（L0 + L1a + L1b + L1c + L1d + 平台平面 + L2 账单与汇总 + 白标换肤 · v5.62）
 
 本目录是从 `docs/养老康养SaaS全栈技术方案.md`（v5.12）拆出的**可执行**建库脚本，覆盖 §3.4 的 L0 / L1a / L1b 三个批次（v5.60 起 L2 的账单两表也已落地），共 47 张业务表（v5.3 加 `cache_epochs`、v5.60 加 `fee_bills`/`bill_items`）；不含 L2 的收款流水（`payments`）与 `report_snapshots`，也不含 L3。另外带一个已跑通的后端骨架（`server/`：租户隔离 + 审计 + 幂等 + 鉴权（token 版本戳吊销 + 续期）+ 平台/租户双通道 + 账号/角色（含自定义数据范围明细维护、账号「组织语境」绑定与候选目录、跨语境一键改绑、授权来源与生效期（明细接口 + 生效期接管权限点与数据范围 + v4.3 弹窗内可编辑 + v4.4 候选目录按范围过滤与死语境可清可搬））+ 档案（含归属院区列）+ 照护管理/执行双层 + 院区数据范围（任务 + 档案本体归属与读 + 床位 + 报表 + 入住写路径归属跟随 + CUSTOM 明细）+ 平台开通/启停租户 + 套餐权益（第二道 403）+ 换档续约与按机构微调权益 + 权益缓存 + 订阅到期清扫 + 平台审计日志）与前端（`frontend-web/`：Web 后台（角色页含「数据范围」对话框、账号页含「组织语境」授权与「绑定组织」列（v4.4 起带 `（已删除）/（已停用）` 状态与死语境提示）、档案页含「归属院区」下拉）+ `/m` 护理员移动端 + 平台运营台含审计页 + 院区报表页含时间区间、CSV 导出、按日/周趋势、按院区并列的多条曲线与「在住来源」快照标注（v4.5 / v4.6 记录今日、回填区间））。v4.7 起审计页能看出每条记录指向的机构现在是什么状态（死语境筛选 + 汇总，`resource_id` 落地，路径不存在也不再 500 而是 404）；v4.8 起审计台能整段带走（「导出 CSV」按当前筛选导出，12 列、上限 2000 行、文件末尾写明筛选条件与是否截断，导出动作本身也写一条 `platform.audit.export` 审计）；v4.9 起档案页能批量带走、批量收拾（「导出 CSV」按当前筛选导出 12 列、上限 2000 条、不含身份证与手机号；表格多选 +「置回公共池（N 条）」，整批全或无，在住档案归属随床位走、后端整批退回）；v5.0 起授权明细能**按行**改期（`PATCH /users/{id}/role-grants/{grantId}`，三态语义：缺省＝不动、空串＝清空、有值＝按值写；同语境其它行不受影响），并用 `V8` 迁移把「平台开通租户时自动建的那一行」按保守判据回填成 `PROVISION`。v5.1 再补两处**只读**：平台「套餐与权益」对话框里可以先「先看影响（只读）」——降档会不会掉功能、会掉哪几个、谁的授权行落在那上面（受影响授权行表带语境与生效期，一条都不改）；账号页顶部会主动提示「有 X 条已过期、Y 条 7 天内到期」并可「看清单」，台账逐行给出到期时间、「还剩 n 天」与「去处理」入口。降档只提示、到期不清扫，两条都是「把信息摆到人面前，判断留给人」。v5.9 起台账页的「跨实例汇总」能筛也能交出去：实例 / 维度 / 租户三个等值筛选 + facet 分面（筛完不会把自己选没）、一键导出 10 列 CSV（带 BOM、上限 2000 条、文件末尾写明筛选条件），导出动作本身也写一条 `platform.lock.export` 审计。
 
@@ -48,7 +48,9 @@ scripts/
   report-trend-smoke.ps1    # v3.9 报表趋势 + v4.5 按院区并列与趋势 CSV + v4.6 在住快照：93 条用例，全绿 exit 0（参数 7 + 按日 8 + 按周 3 + 与总览对齐 3 + v4.5 并列/CSV 22 + 钉院区 6 + 造数进桶 9 + v4.6 快照 29）
   admission-scope-smoke.ps1 # v3.6 入住写路径院区范围：35 条用例，全绿 exit 0（跨院区暂离/退院/转床 403 且数据未动、本院区转床 200 再转回复原、公共池老人可入住到本院区床）
   scope-detail-smoke.ps1    # v3.7 CUSTOM 数据范围明细：47 条用例，全绿 exit 0（角色范围读写 + 候选目录 + 403/401/404、造一院区/二院区/公共池三条任务做可见性对照、改明细实时收窄两次、五类参数校验、PATCH 改类型清明细、SQL 造「CUSTOM+空明细」脏数据后不回退成全量、收尾复原 [1,4]）
-  all-smoke.ps1             # 十四组按序串联（auth/account/account-org/l1a/l1b/l1c/l1d-scope/l1d-elder/report/report-trend/admission/l1d-elder-org/scope-detail/platform），逐组日志 work\tmp\chain_v53_<组>.log，末行 GROUPS=14 FAIL_GROUPS=0
+  all-smoke.ps1             # 十六组按序串联（auth/account/account-org/l1a/l1b/l1c/l1d-scope/l1d-elder/report/report-trend/admission/l1d-elder-org/scope-detail/platform/bills/brand），逐组日志 work\tmp\chain_v53_<组>.log，末行 GROUPS=16 TOTAL_BY_SUMMARY=1165 FAIL_GROUPS=0
+  bills-smoke.ps1           # v5.60/v5.61 L2 月度账单与账目汇总：79 条用例（出账/同月幂等/护理等级快照/范围 403/非法账期/明细求和/跨实例幂等 + 汇总缺省账期/账期起止/两组自洽/六档固定顺序/公共池最后/未来月 200 且 0/孤儿单列不进合计），第 15 组
+  brand-smoke.ps1           # v5.62 白标换肤纵切：54 条用例（8 组 B0–B53：匿名 bootstrap 四态同构 / 限流 42900 + Retry-After / 租户侧 GET /brand / 平台 GET+PUT+preview / 对比度回退 / 跨租户负向与通道隔离 / 直改库等价 / finally 还原），第 16 组；B7 打 80 次 burst 后自带 62s 等窗口
   multi-instance-smoke.ps1 # v5.3 双实例一致性：23 条用例（要求 38080 与 38081 同时在线；不进全链）
   platform-smoke.ps1        # 平台平面 + 套餐权益 + 换档续约 + 权益覆盖 + 权益缓存 + 到期清扫 + 审计日志 + token 吊销/续期 + v4.7 审计对象 id 与死语境视图 + v4.8 审计导出 CSV + **v5.1 换档影响预演** + **v5.4 缓存观测** + **v5.6 登录锁定台账** + **v5.7 锁定事件审计** + **v5.8 跨实例锁定汇总** + **v5.9 锁定事件筛选与导出**：242 条用例，全绿 exit 0（v5.8 的 224 条 + v5.9 新增 19 条：无筛选 `filters` 三 null / `facets` 三项与三份分布一致 / 筛 ACCOUNT 后 total 不变且事件全 ACCOUNT / 筛未知维度 total 0 且回显 / 按标签值 `(未标注)` 能筛 / 筛选后 `facets` 仍是未筛选口径 / 导出 200 + `text/csv` / `X-Report-Rows` 等于 total / BOM 三字节 / 10 列表头逐字 / 尾注含窗口与匹配条数 / 带筛选文件名含 `-filtered` / 两次导出 → 2 行审计 / 导出审计可查 / 收尾按 id 区间清理；v5.8 新增 15 条：默认 60/20 回显 / 越界夹 1..1440 与 1..100 / 时间口径 19 字符不含 T / 造锁后 total +1 / 新事件带本实例标识 / 明细平铺 ACCOUNT|DEMO|5|300|127.0.*.* / limit=1 只回 1 条 / 首条 id = 库内 max(id) / 1440 窗口含「(未标注)」/ 三个分布和都等于 total / 租户分布同含「(平台通道)」与 DEMO / 只读（两次 total 不变）/ 租户 token 403 / 无 token 401 / 按 id 区间清理；v5.6 新增 19 条：阈值与开关回显 / 造真锁第 6 次 429 / 账号条目租户与用户名对上 / 剩余秒数 1..300 / 失败次数=阈值 / 只列锁定中 / 来源未锁 / 只读（两次查询锁定数不变且秒数只减不增）/ 平台第 6 次 429 / 平台锁以 `P` 标识 / 平台失败不进来源维度 / 两条锁并存 / 降序 / 响应无一处完整 IPv4 / 租户 token 403 / 无 token 401；v5.0 的 146 条 + v5.1 新增 17 条：降档方向与 4 个功能码逐字 / 受影响 3 行 1 账号 1 角色 / 三条都 ACTIVE 且带 grantId / 调用前后授权行数与生效期都没变 / note 两句话术 / 同档 SAME / 不存在套餐 400 带可选 / 缺 planCode 400 / 租户不存在 404 / 租户 token 403 / 无 token 401 / 降档响应带 impact / 升档响应带 UPGRADE 且不掉功能 / 只续约不带 impact / 预演写审计；会临时停用 T2、临时开通并清理 SMK_XXXX(PRO)/SMK_BXXXX(BASIC)/SMK_SWP(PRO)，其中若干条故意绕过接口直改库以验证缓存命中与过期清扫）
 docs/
@@ -58,6 +60,7 @@ docs/
   contracts/l1b-care.yaml       # L1b 组 OpenAPI 3.1（10 路径 / 15 schema）
   contracts/l1c-care-staff.yaml # L1c 组 OpenAPI 3.1（5 路径 / 6 schema，只管增量部分）
   contracts/l1d-org-scope.yaml  # L1d 院区范围增量（9 路径：任务 6 + 档案读 3，含 orgName/executorName）
+  contracts/brand-theme.yaml    # 白标与主题（v5.62：4 路径 / 5 操作 / 10 schema：匿名 bootstrap · 租户 GET /brand · 平台 GET/PUT /tenants/{id}/brand · POST .../brand/preview）
   contracts/l1e-report.yaml     # L1e 床位/报表增量（v4.6：6 路径 / 13 schema：院区总览含 from/to 与 range + CSV 导出 + 床位口径 + 趋势按日/周分桶 + v4.5 按院区并列与趋势 CSV + v4.6 两个快照写端点与 ResidentSource）
   contracts/platform.yaml       # 平台平面（**v5.9：20 路径 / 32 schema**：v5.9 加 `GET /auth/lock-events/export`、给 `/auth/lock-events` 加 `instance`/`dimension`/`tenantCode` 三参数与 `filters`/`facets`、新增 `LockEventFilter`；v5.8 加 `GET /auth/lock-events`（`LockEventGroup` / `LockEvent` / `LockEventSummary`）；v5.7 补 `LoginLockSnapshot.droppedAudits`、`AuditLogRow.detail` 与 `DENIED` 结果档；v5.6 固有 18 / 28：平台登录/续期 + 套餐/功能目录 + 租户总览/详情/启停/开通 + 换档续约 + 权益快照 + 覆盖增删 + 到期清扫 + 审计日志（含 targetDead 筛选）+ 死语境汇总 + 审计导出 CSV + **v5.1 换档影响预演 `/tenants/{id}/plan-impact`**（`PlanImpact` / `PlanImpactSummary` / `PlanImpactFeature` / `PlanImpactGrant`，`SubscriptionUpdateResult` 补 `impact`）+ 手动吊销 token + **v5.5 登录 429（`PlatformLoginLocked`）** + **v5.6 登录锁定台账 `GET /auth/login-locks`**（`LoginLockItem` / `LoginLockSnapshot`：阈值回显 + 计数表规模 + 锁定清单，IP 已打码）；v5.1 时为 17 路径 / 23 schema、v4.8 时为 16 路径 / 19 schema）
 server/                    # kk-core(内核) + kk-start(启动器)，Boot 4.2.0 + MP 3.5.16 + Flyway 12.11.0
@@ -533,8 +536,31 @@ L2 结算一直排在「费用模块开工前」，因为真正难的是收款�
 - 四条 400：`period` 空 / 不是 `YYYY-MM` / 月份越界 / 晚于当前月；另有「档案不是 `IN_CARE`」→ 400。同一 (租户, 老人, 账期) 已存在时 **幂等返回既有那张并 `repeat=true`**，不重复插。
 - 范围校验单独写（`requireElderInScope`）：`ElderService.get` 的 `ensureInScope` 对有 `data.elder.manage` 的账号直接放行（历史口径），账单是整院区的钱，这里一律按 `DataScope.allows` 判、**不豁免权限点**。
 - 前端 `ElderDetailPanel.vue` 新增「费用账单」tab：账期输入（默认当月）+「生成这个月的账单」+ 表格（账期 / 护理等级 / 金额 / 状态 / 生成时间 / 看明细）+ 明细对话框（项目 / 数量 / 单价 / 金额 / 备注 + 合计 + 价目口径原文）。
-- 冒烟 `scripts/bills-smoke.ps1` **45 条**（含跨实例幂等：38081 不在线时该条自动跳过）；`all-smoke.ps1` 第 **15** 组，全链合计 **1109 → 1077**（同轮 `platform-smoke` 按契约重建为 207 条）。契约 `docs/contracts/l2-bill.yaml`（3 路径 / 5 schema）。
-- **刻意不做**：`payments`（收款流水）、`report_snapshots`、长护险申报、账单状态流转（只写 `DRAFT`）、账单删除（流水禁删，纠错走新增更正账单）、价目表（没机构报价，建了就是空表）。
+- 冒烟 `scripts/bills-smoke.ps1` **45 条**（含跨实例幂等：38081 不在线时该条自动跳过）；`all-smoke.ps1` 第 **15** 组，全链合计 **1109 → 1077**（**中途口径**：同轮末 `platform-smoke` 按契约重建为 207 条，终态是 15 组 **1111** 条，见 v5.61 条目）。契约 `docs/contracts/l2-bill.yaml`（3 路径 / 5 schema）。
+- **刻意不做**：`payments`（收款流水）、`report_snapshots`、长护险申报、账单状态流转（只写 `DRAFT`）、账单删除（流水禁删；「纠错走新增更正账单」是 L2 收口目标口径，**本版无更正路径**，见方案 §4.78）、价目表（没机构报价，建了就是空表）。
+
+### 复核 F 项的口径收口（v5.63，纯文档）
+
+第三方复核提的 F1–F5 里，三条是真口径问题、一条比复核说的更严重、两条落在视图上不属这版。零代码、零迁移，因此不打 jar、不重跑全链（仍 16 组 1165 条）。
+
+- **F1 更正账单**：`V12` 注释与 README v5.60 写的「纠错走新增更正账单」在现有端点上走不通——只有 `POST /bills/generate` + 两个 GET，`uniq_bill_period` 又钉死「同老人同账期一张」。不改已发布迁移的 COMMENT（红线），改成明确「本版不支持更正」，并把 L2 冲正要定的三件事写下：唯一键（放宽版本号 or `correction_of` 自引用列）、状态机（谁可转谁）、端点形态（负数账单 or 带 `correction_of` 的正数账单）。
+- **F2 蓝图漂移**：§3 的 `fee_bills` 蓝图（`UNPAID/PARTIAL/PAID`、`issued_at/due_at`、`period VARCHAR(16)`、有 `deleted_at`）与 V12 落地口径（`DRAFT/ISSUED/SETTLED`、`period VARCHAR(7)`、`generated_by/generated_at/note`、无 `deleted_at`）不一致 → 蓝图前加「口径冻结」，以 V12 与 §4.75 为准，`payments`/对账按新口径设计。
+- **F3 规则排列**：复核说「89 排在 88 前」其实是 69 之后整段 70–89 倒序插入（69→89→88→…→70→90→91→92）。已按编号递增重排（只移动行块，104 行进 104 行出、逐行集合比对一致），`## 硬规则` 开头补排列约定，删掉规则 88 里与实际相反的那句自述。
+- **F5 计数**：v5.60 条目「1109 → 1077」加注「中途口径，终态 1111」。
+- **F4② / O1**：出账按钮 loading（`ElderDetailPanel.vue`）与 PC `onTeamChange` 不清 `assigneeFilter`（`CareView.vue`）都落在视图文件，移出本版、并入 UI 改造批次。
+
+### 白标换肤：一套代码按租户换皮，版本号只用代际号（v5.62）
+
+v5.61 之后，页面长得一样、名字一样，谁也没法把它交给第二家机构去用。主题这条线原本由另一个 agent 起了头（契约、`BrandService`、注入器、页面接线都写了），但一条冒烟没跑、一次真机没看。这一版把它推到「跑得起来 + 可回归」。
+
+- 后端零新增表、零迁移：`themeVersion` 就是 `cache_epochs(scope=brand)` 的代际号（`PUT` 与业务写入同事务 bump，跨实例天然一致）；`BrandService` 按 `tenantId` + TTL 60s 缓存，命中前比代际号。匿名 `GET /brand/bootstrap`（登录页换肤、**四态同构**、内存固定 60s 窗口 60 次/分钟限流）与登录后 `GET /brand` 走同一个 `packageOf`。
+- 平台三端点挂 `PlatformController`：`GET /tenants/{id}/brand`、`PUT`（`@Audit(platform.tenant.brand.update, skipOnError)`）、`POST .../brand/preview`（只读，只回对比度结论与 warnings）。
+- 前端：`stores/brand.ts` + `utils/themeTokens.ts`（品牌包 → `--ky-*` 与全套 `--el-color-primary*`；色阶只做「枚举 → 值」映射）+ `main.ts` 先读缓存同步注入、再异步拉包；平台租户页新增**品牌配置弹窗**（名称 / 主色 / 主题预设 / 配色模式 / Logo / 欢迎语 / 副标题 + 预览对比度 + 保存即生效，顶部回显版本号与最近更新时间）。
+- 修三个真缺陷：① `tenants.status` 是 `tinyint(1)`、JDBC 映射成 **Boolean**，而 `bootstrap` 用 `instanceof Number` 判启用 → 所有合法租户都被判停用、bootstrap 恒回 `themeVersion=0` 的默认包（与 `/brand` 两套白标）；② 品牌弹窗 `720px` 在 684 视口横向溢出（改 `min(720px, 92vw)`）；③ 深色模式登录页卡片写死 `#fff`、标题用 `--ky-ink` → 白卡浅字几乎读不出（新增 `--ky-card` token，卡片/底/字/阴影成套接 token）。
+- 冒烟 `scripts/brand-smoke.ps1` **54 条**（8 组 B0–B53，第 16 组）：全链 **十六组 1165 条** `FAIL_GROUPS=0`、双实例 23/23、闸门 R0 47/47。
+- 真机（4173，684×727）：弹窗「版本 18 · 对比度达标 · 最近更新 2026-12-28 14:13:29」→ 预览 **4.55:1** → 切深色保存版本 **19**，**登录页下一个请求即 `html.dark` + `--ky-bg=#14181f`**（不重登）→ 修后卡片 `rgb(28,34,48)`、标题 `rgb(230,233,239)` → 切回浅色版本 **20**、登录页恢复白卡。
+- **刻意不做**：菜单树下发 / 字段级授权（T2/T3）、i18n / 域名证书 / 移动端包名（T4）、自定义 HTML/CSS 与拖拽布局、每租户独立页面结构。
+- **未验**：417 精确视口（in-app browser 无 setViewport，按 684 近似）、长辈模式（`fontScale=LARGE`）、`prefers-reduced-motion` 各切一次。
 
 ### 月度账目汇总：这个月出了多少钱，按院区、按护理档一次摊开（v5.61）
 

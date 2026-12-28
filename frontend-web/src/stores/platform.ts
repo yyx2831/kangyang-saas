@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import type { PlatformLoginResult } from '../api/types'
 import { platformLogin } from '../api'
 import { PLATFORM_TOKEN_KEY, PLATFORM_SUBJECT_KEY } from '../api/http'
+import { useBrandStore } from './brand'
 
 function readSubject(): PlatformLoginResult | null {
   const raw = localStorage.getItem(PLATFORM_SUBJECT_KEY)
@@ -36,6 +37,9 @@ export const usePlatformStore = defineStore('platform', {
       this.subject = result
       localStorage.setItem(PLATFORM_TOKEN_KEY, result.token)
       localStorage.setItem(PLATFORM_SUBJECT_KEY, JSON.stringify(result))
+      // T1.4：平台通道不消费租户品牌包，登录成功后清掉上一份（设计稿 §3.4），
+      // 否则平台台会看到上一个租户的 Logo / 主色。
+      useBrandStore().clear()
     },
 
     logout() {

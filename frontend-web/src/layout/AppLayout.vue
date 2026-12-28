@@ -3,8 +3,10 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
+import { useBrandStore } from '../stores/brand'
 
 const auth = useAuthStore()
+const brand = useBrandStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -37,8 +39,9 @@ async function logout() {
   <el-container class="ky-shell">
     <el-aside width="208px" class="ky-aside">
       <div class="ky-brand">
-        <span class="ky-brand-dot" />
-        养老康养 SaaS
+        <img v-if="brand.logo" :src="brand.logo" class="ky-brand-logo" alt="" />
+        <span v-else class="ky-brand-dot" />
+        {{ brand.name }}
       </div>
       <el-menu :default-active="active" router class="ky-menu">
         <el-menu-item v-for="m in menus" :key="m.path" :index="m.path">{{ m.title }}</el-menu-item>
@@ -89,6 +92,12 @@ async function logout() {
   height: 10px;
   border-radius: 50%;
   background: var(--ky-brand);
+}
+
+.ky-brand-logo {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
 }
 
 .ky-menu {

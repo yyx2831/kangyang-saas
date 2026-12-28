@@ -1,8 +1,29 @@
 :root {
+  /* 兜底值：JS 注入前不闪；注入后由 :root 上的 inline style 覆盖（inline 优先于样式表）。 */
   --ky-bg: #f5f7fa;
   --ky-ink: #1f2733;
   --ky-muted: #6b7785;
+  --ky-line: #e4e7ed;
   --ky-brand: #2f6fed;
+  --ky-brand-on: #ffffff;
+  --ky-radius: 10px;
+  --ky-space: 18px;
+  --ky-font-size: 15px;
+  --ky-font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', system-ui, sans-serif;
+  --ky-shadow: 0 1px 2px rgba(31, 39, 51, 0.06);
+
+  /* Element Plus 桥接兜底：服务端没下发色阶时才用 color-mix 降级，
+     绝不覆盖服务端值——注入器写的是 :root 的 inline style，优先级高于这里的声明。 */
+  --el-color-primary: var(--ky-brand);
+  --el-color-primary-light-3: color-mix(in srgb, var(--ky-brand) 70%, #fff);
+  --el-color-primary-light-5: color-mix(in srgb, var(--ky-brand) 50%, #fff);
+  --el-color-primary-light-7: color-mix(in srgb, var(--ky-brand) 30%, #fff);
+  --el-color-primary-light-8: color-mix(in srgb, var(--ky-brand) 20%, #fff);
+  --el-color-primary-light-9: color-mix(in srgb, var(--ky-brand) 10%, #fff);
+  --el-color-primary-dark-2: color-mix(in srgb, var(--ky-brand) 80%, #000);
+  --el-border-radius-base: var(--ky-radius);
+  --el-font-size-base: var(--ky-font-size);
+  --el-font-family: var(--ky-font-family);
 }
 
 * {
@@ -20,20 +41,20 @@ body {
   background: var(--ky-bg);
   color: var(--ky-ink);
   /* 方案 §6.4：基础字号 ≥14px，正文对比度 ≥4.5:1 */
-  font-size: 15px;
-  font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', system-ui, sans-serif;
+  font-size: var(--ky-font-size);
+  font-family: var(--ky-font-family);
   -webkit-font-smoothing: antialiased;
 }
 
 .ky-page {
-  padding: 18px;
+  padding: var(--ky-space);
 }
 
 .ky-card {
   background: #fff;
-  border-radius: 10px;
-  padding: 18px;
-  box-shadow: 0 1px 2px rgba(31, 39, 51, 0.06);
+  border-radius: var(--ky-radius);
+  padding: var(--ky-space);
+  box-shadow: var(--ky-shadow);
 }
 
 .ky-toolbar {
@@ -66,3 +87,53 @@ body {
   font-weight: 600;
 }
 
+/* ── T1.3：dataset 驱动的呈现层开关 ──
+   只允许枚举选择器，不给租户写自定义 CSS / HTML / 脚本（需求 §3 不做清单）。 */
+
+/* 动效：dataset.motion 与 prefers-reduced-motion 取严后由注入器写值；这里只做关闭与收敛。 */
+:root[data-motion='off'] *,
+:root[data-motion='off'] *::before,
+:root[data-motion='off'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-motion='reduced'] *,
+:root[data-motion='reduced'] *::before,
+:root[data-motion='reduced'] *::after {
+  transition-duration: 0.15s !important;
+}
+
+/* 长辈模式：字号 / 密度已经由 --ky-font-size、--ky-space 承担，这里只放宽触控间距。 */
+:root[data-font-scale='xlarge'] .ky-toolbar {
+  gap: 14px;
+}
+
+/* 登录页四种预置布局（骨架，T1.4 接线）：不注入自定义 CSS，只切排布。 */
+:root[data-login-layout='split'] .ky-login {
+  justify-content: space-between;
+}
+
+:root[data-login-layout='center'] .ky-login {
+  justify-content: center;
+}
+
+:root[data-login-layout='fullscreen'] .ky-login {
+  min-height: 100vh;
+}
+
+:root[data-login-layout='brand-wall'] .ky-login {
+  background: var(--ky-brand);
+  color: var(--ky-brand-on);
+}
+
+/* 侧栏三形态（骨架）。 */
+:root[data-sidebar-style='glass'] .ky-sidebar {
+  backdrop-filter: blur(8px);
+}
+
+:root[data-sidebar-style='thin-line'] .ky-sidebar {
+  border-right: 1px solid var(--ky-line);
+}

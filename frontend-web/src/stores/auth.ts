@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
 import type { LoginResult } from '../api/types'
-import { login as loginApi } from '../api'
+import { getBrand, login as loginApi } from '../api'
 import { TOKEN_KEY, USER_KEY } from '../api/http'
+import { useBrandStore, LAST_TENANT_KEY } from './brand'
 
 function readUser(): LoginResult | null {
   const raw = localStorage.getItem(USER_KEY)
@@ -36,6 +37,12 @@ export const useAuthStore = defineStore('auth', {
       this.tenantCode = tenantCode
       localStorage.setItem(TOKEN_KEY, result.token)
       localStorage.setItem(USER_KEY, JSON.stringify(result))
+      // T1.4：记下本次租户编码供登录页预取初值，并用 token 的 tid 拉正式品牌包写缓存
+      // （登录页预取 persist=false 不写缓存；品牌接口失败静默，不阻断登录）。
+      localStorage.setItem(LAST_TENANT_KEY, tenantCode)
+      getBrand()
+        .then((pkg) => useBrandStore().apply(pkg))
+        .catch(() => {})
     },
 
     logout() {

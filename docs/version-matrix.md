@@ -39,5 +39,5 @@
 
 - **JeecgBoot 与 Boot 4 不共存**：JeecgBoot 主线依赖 Boot 3.x 的 starter，迁移到 Boot 4 需要它自己先升级。二者只能选一个：走 Boot 4.2（本 PoC 已证明可行，代价是放弃 JeecgBoot 的代码生成与低代码页面）；或留在 Boot 3.x（3.5 OSS 已于 2026-06-30 结束，等于从停维分支起步，方案 §1.2 明确否决）。**结论：Boot 4.2 路径成立，JeecgBoot 只能当参考实现，不引入依赖。**
 - MySQL 8.4 LTS 未测；容器只有 8.0.19。8.4 的差异点已知有：`mysql_native_password` 默认关闭（当前 compose 已显式开启，迁移时要改 `caching_sha2_password`）、`TINYINT(1)` 显示宽度移除。
-- 前端矩阵（Vue 3 / Vite / uni-app）尚未实测，本文件只覆盖后端。
+- 前端矩阵（Vue 3 / Vite / uni-app）：v5.62 起有首轮实测（in-app browser 684×727：租户登录页浅色 / 平台登录页 / 平台租户台 / 品牌配置弹窗 / 深色模式登录页 / `/m/tasks` 移动端），但 **417 精确视口（in-app browser 无 setViewport）、长辈模式 `fontScale=LARGE`、`prefers-reduced-motion` 仍未实测**；后端部分见上。
 - 只验证了「空库从零迁移」，未验证「已有库增量升级」（V3 之后才有意义）。
