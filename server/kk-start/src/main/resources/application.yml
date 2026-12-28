@@ -1,0 +1,76 @@
+server:
+  port: 38080
+
+spring:
+  application:
+    name: kangyang-server
+  datasource:
+    url: jdbc:mysql://127.0.0.1:33306/kangyang_poc?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 8
+  flyway:
+    # 骨架阶段关闭：库已由 V1/V2 建好且无 flyway_schema_history；迁移路径在 PoC 阶段验证过
+    enabled: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      # 逻辑删除统一走 deleted_at：实体里有 deletedAt 属性的表自动生效
+      logic-delete-field: deletedAt
+      logic-delete-value: "now()"
+      logic-not-delete-value: "null"
+
+kangyang:
+  audit:
+    retain-years: 6
+  subscription:
+    # 到期清扫：每小时第 5 分钟把 ACTIVE/GRACE 的到期订阅落成表内状态（EXPIRED），可关
+    sweep-enabled: ${KANGYANG_SWEEP_ENABLED:true}
+    sweep-cron: "0 5 * * * *"
+  report:
+    # 在住/床位按日快照（v4.6）：每天 23:55 记一次当天末刻的真实状态，可关
+    occupancy-enabled: ${KANGYANG_OCCUPANCY_ENABLED:true}
+    occupancy-cron: "0 55 23 * * *"
+  auth:
+    # jwt：所有 /api/** 必须带 Bearer token；header：仅本地联调，直接信 X-Tenant-Id（生产禁用）
+    mode: jwt
+    # 生产必须用环境变量覆盖，密钥不入库、不进 git
+    jwt-secret: ${KANGYANG_JWT_SECRET:dev-only-secret-please-change-0123456789abcdef}
+    ttl-seconds: 7200
+    # token 版本戳缓存（v3.4）：吊销后本进程立即失效；绕过接口直改库最迟这么多秒生效
+    # v5.3 起跨实例一致靠库里的代际号（cache_epochs.version），TTL 只兜「绕过代际号的直改库」
+    version-cache:
+      ttl-seconds: ${KANGYANG_TOKEN_VERSION_CACHE_SECONDS:60}
+    # 权限点现算结果缓存（v5.2）：跨实例靠 cache_epochs.perm 代际号保持一致，
+    # TTL 只兜「时间自己走到」（授权 effective_from 到点生效）这类不改变代际号的变化
+    perm-cache:
+      ttl-seconds: ${KANGYANG_PERM_CACHE_SECONDS:10}
+    # 登录失败限流（v5.5）：防撞库。账号维度 5 次/5 分钟 → 锁 5 分钟；来源维度（IP）阈值高一个量级，
+    # 因为同一 NAT 后面的真实用户会互相连累。计数只在内存里，多实例各算一份（重启即清）。
+    login-guard:
+      enabled: ${KANGYANG_LOGIN_GUARD_ENABLED:true}
+      max-failures: ${KANGYANG_LOGIN_GUARD_MAX_FAILURES:5}
+      window-seconds: ${KANGYANG_LOGIN_GUARD_WINDOW_SECONDS:300}
+      lock-seconds: ${KANGYANG_LOGIN_GUARD_LOCK_SECONDS:300}
+      ip-max-failures: ${KANGYANG_LOGIN_GUARD_IP_MAX_FAILURES:40}
+  entitlement:
+    # 权益整份快照缓存（v3.2）：跨实例靠 cache_epochs.entitlement 代际号保持一致，
+    # TTL 与「订阅 end_at / grace_until」取较早者对齐（到期那一刻不再命中）
+    cache:
+      ttl-seconds: ${KANGYANG_ENTITLEMENT_CACHE_SECONDS:60}
+
+logging:
+  level:
+    com.kangyang: debug

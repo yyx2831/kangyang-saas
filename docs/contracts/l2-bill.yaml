@@ -1,0 +1,344 @@
+openapi: 3.1.0
+info:
+  title: 养老康养 SaaS · L2 结算最小纵切（月度费用账单 / 账单明细）
+  version: 0.1.0
+  description: |
+    V12（v5.60）两张表的接口契约，与 `docs/养老康养SaaS全栈技术方案.md` §3.4、§4.75 一一对应。
+    权限点复用 `data.elder.manage`：账单挂在档案上，不新增权限点、不新增菜单节点，
+    避免套餐目录（`plan_features`）的功能数断言连锁变化。租户由 JWT 的 tid 决定，路径里不出现 tenantId。
+    四条硬规则在此重申（都有脚本与自检兜底）：
+    - `fee_bills` / `bill_items` 是流水，**表里没有 deleted_at**，所以本组刻意没有 PATCH / DELETE，调了返回 405；
+    - 账单是**快照**：出账时把档案护理等级抄进 `careLevel`，之后改档案不回改已出账的账单；
+    - 一个老人一个账期（`period` = `YYYY-MM`）只有一张账单，重复生成返回既有那张并置 `repeat=true`，不再插入；
+    - 账面金额只能等于明细金额之和（`amount` = Σ `items.amount`），价目口径原文由 `priceRule` 原样回给界面。
+    校验口径与 `scripts/bills-smoke.ps1`（45 条）一致。
+servers:
+  - url: http://127.0.0.1:38080
+security:
+  - bearerAuth: []
+tags:
+  - name: elder-bills
+    description: 月度费用账单（data.elder.manage）
+
+paths:
+  /api/v1/bills/summary:
+    get:
+      tags: [elder-bills]
+      summary: 月度账目汇总（按院区 / 护理等级，只读）
+      description: |
+        `period` 可空（空 = 当前月），传了只认 `YYYY-MM`（月份 01–12）。
+        **只读**：不生成账单、不改任何状态；本组没有 POST，调了返回 405。
+        与账单列表同一份范围判定：SQL 只按账期捞本租户该月的账单，范围内由 Java 逐条判 `DataScope.allows`，
+        所以「这里的合计」= 「你在档案里能看到这些人的账」。
+        档案被逻辑删、账还留着的（孤儿账单）单独计入 `orphanBills`，**不进合计**——归属无法判定就不猜一个院区。
+        `byOrg` 与 `byCareLevel` 的老人数 / 张数 / 金额分别相加都等于顶层合计（一张账只属一位老人、一个护理档快照）。
+        `byOrg` 金额倒序、公共池（`orgId=null`）排最后；`byCareLevel` 按固定六档次序（能力完好→…→未评估）。
+      parameters:
+        - name: period
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+          description: 账期 YYYY-MM；不传 = 当前月。这里只是查，允许未来月份（合计恒为 0）
+      responses:
+        '200':
+          description: 汇总
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/BillSummary' }
+        '400':
+          description: period 格式错 / 月份越界
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/elders/{id}/bills:
+    get:
+      tags: [elder-bills]
+      summary: 该长者的账单列表（账期倒序，带明细与价目口径）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 账单数组（可能为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/FeeBill' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/elders/{id}/bills/generate:
+    post:
+      tags: [elder-bills]
+      summary: 生成某月账单（同老人同月幂等）
+      description: |
+        `period` 只认 `YYYY-MM`；晚于当前月一律 400（账单是「已经住过的那个月的钱」）。
+        档案状态不是 `IN_CARE` 时 400（退院/暂离档案不出月度账单）。
+        同一 (tenantId, elderId, period) 已存在时不新建，返回既有账单且 `repeat=true`。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: period
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+          description: 账期 YYYY-MM；月份 01–12；不得晚于当前月
+      responses:
+        '200':
+          description: 生成结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/BillGenResult' }
+        '400':
+          description: period 缺失/格式错/月份越界/晚于当前月/档案非在住
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/elders/{id}/bills/{billId}:
+    get:
+      tags: [elder-bills]
+      summary: 单张账单明细
+      description: 账单不属于路径里的长者时返回 404（不区分「不存在」与「不属于」，避免探测面）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 账单 + 明细
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/FeeBill' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    Unauthorized:
+      description: 未登录或 token 失效（40100）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorBody' }
+    Forbidden:
+      description: 缺少 data.elder.manage 或档案不在数据范围（40300）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorBody' }
+    NotFound:
+      description: 档案或账单不存在 / 账单不属于该长者（40400）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorBody' }
+
+  schemas:
+    ApiEnvelope:
+      type: object
+      properties:
+        code: { type: integer, example: 0 }
+        message: { type: string, example: ok }
+        data: {}
+      description: code 0 = 成功；40001 参数非法、40100 未认证、40300 无权限、40400 不存在、40501 方法不允许、50001 业务错误
+
+    ErrorBody:
+      type: object
+      properties:
+        code: { type: integer, example: 40001 }
+        message: { type: string, example: period 只认 YYYY-MM，收到：202612 }
+        data: { nullable: true }
+
+    BillGenResult:
+      type: object
+      properties:
+        bill: { $ref: '#/components/schemas/FeeBill' }
+        repeat:
+          type: boolean
+          example: false
+          description: true = 这次没有新建，返回的是早已出过的同一张账单
+      required: [bill, repeat]
+
+    BillSummary:
+      type: object
+      description: 月度账目汇总（只读）。金额全是「已出账」，不是「已收账」——本版账单只有 DRAFT。
+      properties:
+        period: { type: string, example: '2026-12', description: 实际统计的账期（不传参时回当前月） }
+        periodStart: { type: string, format: date, example: '2026-12-01' }
+        periodEnd: { type: string, format: date, example: '2026-12-31' }
+        elderCount:
+          type: integer
+          example: 1
+          description: 有账单的老人去重数（不是档案总数；没出账的人不在本月这张表里）
+        billCount: { type: integer, example: 1 }
+        amount:
+          type: number
+          example: 3900.00
+          description: 合计金额，JSON 数字、固定两位小数（后端聚合值；账单实体的 amount 仍是 DECIMAL 字符串）
+        orphanBills:
+          type: integer
+          example: 0
+          description: 档案已逻辑删除、账还留着的张数；无法判定院区，所以不进合计
+        statusNote:
+          type: string
+          example: '本版账单只有「草稿（DRAFT）」态：这里的金额是已出账，不是已收账（还没建收款）'
+        scopeNote:
+          type: string
+          example: '只统计你数据范围内的院区与老人，公共池一并计入；范围外的院区不会出现在这张表里'
+        priceRule: { type: string, description: 价目口径原文，界面原样显示 }
+        byOrg:
+          type: array
+          items: { $ref: '#/components/schemas/BillSummaryOrg' }
+        byCareLevel:
+          type: array
+          items: { $ref: '#/components/schemas/BillSummaryLevel' }
+        hint:
+          type: string
+          example: '想多出几个人的账，去「长者档案」逐人出账；这张表只读，不会帮你生成账单'
+      required: [period, elderCount, billCount, amount, orphanBills, byOrg, byCareLevel]
+
+    BillSummaryOrg:
+      type: object
+      properties:
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          example: 1
+          description: null = 租户公共池（未指定院区的档案/账单）
+        orgName:
+          type: string
+          example: 示范养老机构
+          description: '公共池固定为「公共池（未指定院区）」；查不到名字兜成「院区 #id」'
+        elders: { type: integer, example: 1 }
+        bills: { type: integer, example: 1 }
+        amount: { type: number, example: 3900.00 }
+      required: [orgId, orgName, elders, bills, amount]
+
+    BillSummaryLevel:
+      type: object
+      properties:
+        careLevel:
+          type: string
+          example: 半失能
+          description: 账单上的护理等级快照按 FeeRule 归并后的六档：能力完好 / 半失能 / 失能 / 重度 / 完全失能 / 未评估
+        elders: { type: integer, example: 1 }
+        bills: { type: integer, example: 1 }
+        amount: { type: number, example: 3900.00 }
+      required: [careLevel, elders, bills, amount]
+
+    FeeBill:
+      type: object
+      properties:
+        id: { type: integer, format: int64, example: 5 }
+        tenantId: { type: integer, format: int64, example: 1 }
+        elderId: { type: integer, format: int64, example: 1407 }
+        billNo:
+          type: string
+          example: FY202612-E1407
+          description: '`FY{YYYYMM}-E{elderId}`，永久不可复用；裸键 (tenant_id, bill_no) 唯一'
+        period:
+          type: string
+          example: '2026-12'
+          description: 账期 YYYY-MM；裸键 (tenant_id, elder_id, period) 唯一
+        periodStart: { type: string, format: date, example: '2026-12-01' }
+        periodEnd: { type: string, format: date, example: '2026-12-31' }
+        careLevel:
+          type: string
+          nullable: true
+          example: 半失能
+          description: 出账时的档案护理等级快照；档案为空时为 null，不伪造等级
+        amount:
+          type: string
+          example: '3900.00'
+          description: DECIMAL(12,2)；= Σ items.amount
+        status:
+          type: string
+          enum: [DRAFT, ISSUED, SETTLED]
+          example: DRAFT
+          description: DRAFT 草稿 / ISSUED 已出账 / SETTLED 已结清；本版只写 DRAFT
+        generatedBy:
+          type: integer
+          format: int64
+          nullable: true
+          example: 1
+        generatedAt: { type: string, format: date-time, example: '2026-12-27T21:27:20.123' }
+        note:
+          type: string
+          nullable: true
+          example: 演示：按当前档案护理等级出账；账单是快照，改档案不回改已出账的账单
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BillItem' }
+          description: 读端填（瞬态，不落库）；顺序固定 BED、CARE、MEAL
+        priceRule:
+          type: string
+          description: 价目口径原文（瞬态，不落库），界面原样显示
+          example: 演示价目：床位费 1200 / 餐饮费 900 / 护理费按档案护理等级（能力完好 1200、半失能 1800、失能 2400、重度 3000、完全失能 3600、未评估 1500），全部按月计，项目演示口径，待机构确认
+
+    BillItem:
+      type: object
+      properties:
+        id: { type: integer, format: int64, example: 1 }
+        tenantId: { type: integer, format: int64, example: 1 }
+        billId: { type: integer, format: int64, example: 5 }
+        itemCode:
+          type: string
+          enum: [BED, CARE, MEAL]
+          example: CARE
+          description: BED 床位费 / CARE 护理费 / MEAL 餐饮费；裸键 (tenant_id, bill_id, item_code) 唯一
+        itemName: { type: string, example: 护理费 }
+        unit: { type: string, nullable: true, example: 月 }
+        quantity: { type: string, example: '1.00' }
+        unitPrice: { type: string, example: '1800.00' }
+        amount: { type: string, example: '1800.00', description: '= quantity × unitPrice' }
+        remark:
+          type: string
+          nullable: true
+          example: 档案护理等级：半失能
+          description: 这一项按什么算的（等级档位 / 演示固定价）
+        createdAt: { type: string, format: date-time }

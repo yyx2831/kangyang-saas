@@ -1,0 +1,1040 @@
+openapi: 3.1.0
+info:
+  title: 养老康养 SaaS · L1a（长者档案 / 床位 / 评估 / 同意 / 家属授权）
+  version: 0.1.0
+  description: |
+    V2 八张表的接口契约，与 `docs/养老康养SaaS全栈技术方案.md` §4.6 一一对应。
+    租户由 JWT 的 tid 决定，路径里不出现 tenantId；跨租户访问在拦截器层 403，
+    行级隔离由 MyBatis-Plus 插件兜底。
+    敏感字段（身份证、手机）只回掩码，明文永不进响应；写请求传 null = 不改，传含 `*` 的掩码值 = 400。
+    ｜校验口径与 `scripts/l1a-smoke.ps1`（71 条）一致。
+    ｜**增量提示**：v2.5 起 elders 读接口放行 `data.care.execute`（见 l1c-care-staff.yaml），
+    ｜v2.7 起执行侧读档案/联系人叠加院区范围、ElderVO 增 `orgName`（见 l1d-org-scope.yaml）。
+    ｜**v3.8 起档案归属新增本表列 `org_id`**（V5 迁移）：`Elder` / `ElderCreate` / `ElderUpdate` 均带 `orgId`，
+    ｜判定口径为「`orgId` 优先 → `currentBedId` 推导兜底 → 都空即租户公共池」；建档 `orgId=0` = 显式公共池，
+    ｜在住档案改到与床位冲突的院区一律 400。冒烟见 `scripts/l1d-elder-org-smoke.ps1`（40 条）。
+    ｜**v4.9 新增两条批量入口**：`GET /api/v1/elders/export`（导出 CSV，与列表同一份筛选条件、
+    ｜上限 2000 条、不含身份证与手机号、权限收紧到 `data.elder.manage`）与
+    ｜`POST /api/v1/elders/bulk-public-pool`（批量置回公共池，整批全或无）。
+servers:
+  - url: http://127.0.0.1:38080
+security:
+  - bearerAuth: []
+tags:
+  - name: elders
+    description: 长者档案与联系人（data.elder.manage）
+  - name: beds
+    description: 床位（data.bed.manage）
+  - name: admissions
+    description: 入住流水（data.bed.manage）
+  - name: assessments
+    description: 能力/风险评估（data.assess.manage）
+  - name: consents
+    description: 同意台账（data.consent.manage）
+  - name: family-auths
+    description: 家属授权（data.consent.manage）
+
+paths:
+  /api/v1/elders:
+    get:
+      tags: [elders]
+      summary: 档案列表（分页 + 关键字 + 状态）
+      description: |
+        v3.8 起院区范围按「`org_id` 优先、`current_bed_id` 推导兜底、都空即公共池」过滤：
+        有归属按归属判，无归属看床位所在院区，床位也没有则对任何院区放行（租户公共池）。
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+          description: 只搜姓名与院内编号；手机是密文，搜不到
+        - name: status
+          in: query
+          schema: { type: string, enum: [IN_CARE, LEFT, DECEASED] }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfElder' }
+    post:
+      tags: [elders]
+      summary: 建档
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ElderCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Elder' }
+        '400':
+          description: 参数非法 / 院内编号重复
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  /api/v1/elders/export:
+    get:
+      tags: [elders]
+      summary: 档案导出 CSV（v4.9）
+      description: |
+        与 `GET /api/v1/elders` **同一份筛选条件**（后端同一个 `elderCond`），按 id 倒序，
+        单次上限 2000 条；超出时正文尾注写明「已截断」。
+        权限刻意收紧到 `data.elder.manage`（列表是 anyOf 含 `data.care.execute`）：列表是逐页翻，
+        导出是一次性把整表拿走，护理员执行侧不该有这个口子。
+        身份证与手机号**不导出**：它们只做页面掩码展示，不随导出扩散。
+        UTF-8 + BOM、行尾 LF；正文 12 列，末尾 4 行 `#` 尾注（筛选条件 / 匹配与实导条数 / 状态口径 / 敏感字段说明）。
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+          description: 与列表一致：只搜姓名与院内编号
+        - name: status
+          in: query
+          schema: { type: string, enum: [IN_CARE, LEFT, DECEASED] }
+      responses:
+        '200':
+          description: CSV 文件
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: '`attachment; filename="elders-<tenantId>-<status|all>-<yyyyMMddHHmm>.csv"`'
+            X-Report-Rows:
+              schema: { type: integer }
+              description: 数据行数（不含表头与尾注），与尾注 `按 id 倒序导出 M 条` 的 M 一致
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '403':
+          description: 缺 `data.elder.manage`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  /api/v1/elders/bulk-public-pool:
+    post:
+      tags: [elders]
+      summary: 批量置回公共池（v4.9）
+      description: |
+        把选中档案的 `org_id` 置空（= 不归属任何院区）。语义与单条 `PATCH /api/v1/elders/{id}` 的 `orgId = 0` 同一份：
+        在住档案（`current_bed_id` 非空）归属随床位走，一律 400
+        「该档案在住，归属随床位走：请先转床或退院再改归属」，文案前带 `档案 #<id>（<姓名>）` 指到具体一条。
+        **整批全或无**：任何一条校验不过整批退回，库不动。
+        本来就在公共池的档案不算失败，计入 `skipped` 并继续。
+        `ids` 先按去重后条数判上限（200）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/BulkPoolResult' }
+        '400':
+          description: ids 为空 / 超过 200 条 / 含空值 / 含在住档案
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+        '404':
+          description: 含不存在的档案 id
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+        '403':
+          description: 缺 `data.elder.manage`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  /api/v1/elders/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ElderId'
+    get:
+      tags: [elders]
+      summary: 档案详情
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Elder' }
+        '404':
+          description: 不存在（含已逻辑删除）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    patch:
+      tags: [elders]
+      summary: 修改档案
+      description: 身份证/手机传 null 表示不改；传含 `*` 的掩码值直接 400。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ElderUpdate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Elder' }
+        '400':
+          description: 参数非法 / 回填掩码
+    delete:
+      tags: [elders]
+      summary: 逻辑删除
+      description: 删走后 `active_elder_no` 生成列释放，同院内编号可重建。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+        '404':
+          description: 不存在
+
+  /api/v1/elders/{id}/contacts:
+    parameters:
+      - $ref: '#/components/parameters/ElderId'
+    get:
+      tags: [elders]
+      summary: 联系人列表（按优先级）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ElderContact' }
+    post:
+      tags: [elders]
+      summary: 新增联系人
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ElderContactPayload' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ElderContact' }
+
+  /api/v1/elders/{id}/contacts/{cid}:
+    parameters:
+      - $ref: '#/components/parameters/ElderId'
+      - name: cid
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    patch:
+      tags: [elders]
+      summary: 修改联系人
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ElderContactPayload' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ElderContact' }
+    delete:
+      tags: [elders]
+      summary: 删除联系人（逻辑删除）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  /api/v1/elders/{id}/admissions:
+    parameters:
+      - $ref: '#/components/parameters/ElderId'
+    get:
+      tags: [admissions]
+      summary: 入住流水（倒序）
+      description: |
+        需要 data.elder.manage（或角色具备查看能力）。v3.6 起叠加院区范围：老人按当前床位归院区，
+        院区不在当前账号可见集时 403「该长者档案属于其他院区，不在你的数据范围」（无床位＝公共池，放行）。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Admission' }
+        '403':
+          description: 无权限点（ERROR 40300 FORBIDDEN）
+    post:
+      tags: [admissions]
+      summary: 入住动作（ADMISSION / TRANSFER / LEAVE / DISCHARGE）
+      description: |
+        档案状态与床位状态只在这一次调用里收敛：
+        ADMISSION 要求档案无床位、目标床位 IDLE（在住再入住 400）；
+        TRANSFER 要求档案有床位、目标床位 IDLE；
+        LEAVE 保留床位占用；DISCHARGE 释放床位并把档案置 LEFT。
+
+        v3.6 范围（不沿用档案读路径「有 data.elder.manage 就豁免」的口径——那样等于给了档案权限就能跨院区搬人）：
+        老人按 current_bed_id → 床位 → 院区归院区；tenantWide（data_scope_type=ALL）放行，
+        无床位（租户公共池）放行，否则老人院区不在可见集 → 403「该长者档案属于其他院区，不在你的数据范围」；
+        目标床位（ADMISSION / TRANSFER 的 toBedId）一律过床位范围校验 → 跨院区 403
+        「该床位属于其他院区，不在你的数据范围」。因此**跨院区转床默认禁止**，机构管理员（ALL）不受限。
+        校验顺序：存在 404 → 老人范围 403 → 业务前置 → 目标床位范围 403 → 床位空闲 400。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdmissionPayload' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Admission' }
+        '400':
+          description: 状态不满足（无床位转床 / 在住再入住 / 床位已被占）
+        '403':
+          description: 老人或目标床位属于其他院区、或无权限点（ERROR 40300 FORBIDDEN）
+        '404':
+          description: 档案或床位不存在
+
+  /api/v1/elders/{id}/assessments:
+    parameters:
+      - $ref: '#/components/parameters/ElderId'
+    get:
+      tags: [assessments]
+      summary: 评估记录（按时间倒序）
+      parameters:
+        - name: type
+          in: query
+          schema: { type: string, enum: [ABILITY, SAFETY] }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Assessment' }
+    post:
+      tags: [assessments]
+      summary: 新增评估
+      description: versionNo 由服务端按 tenant+elder+type+scaleCode+scaleVersion 取 max+1，换量表独立从 1 起。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssessmentPayload' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Assessment' }
+        '400':
+          description: 量表/枚举非法，或唯一键冲突
+
+  /api/v1/beds:
+    get:
+      tags: [beds]
+      summary: 床位列表
+      description: |
+        v3.5 起叠加院区数据范围（详见 l1e-report.yaml）：全量只来自 data_scope_type='ALL'；
+        范围账号在 SQL 层按「床位归到最近 ORG/CAMPUS 节点 ∈ 可见院区集」过滤，每行带 orgName。
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [IDLE, OCCUPIED, MAINTENANCE] }
+        - name: keyword
+          in: query
+          schema: { type: string }
+          description: 房号/床号模糊
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfBed' }
+    post:
+      tags: [beds]
+      summary: 新增床位（同房间床号唯一）
+      description: |
+        v3.5 起 orgId 必须是调用者可见院区内的组织，否则 403
+        「该组织不属于你所在院区，不能在这里建床位」。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BedCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Bed' }
+        '400':
+          description: 重复床位 / 参数非法
+
+  /api/v1/beds/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    get:
+      tags: [beds]
+      summary: 床位详情
+      description: |
+        v3.5 起叠加院区范围：床位归到的院区不在调用者可见集 → 403
+        「该床位属于其他院区，不在你的数据范围」。PATCH / DELETE 先做同一校验再动库。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Bed' }
+    patch:
+      tags: [beds]
+      summary: 修改床位
+      description: status 手工只能置 IDLE / MAINTENANCE；OCCUPIED 只能由入住流程产生，手工置直接 400。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BedUpdate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Bed' }
+        '400':
+          description: 手工置 OCCUPIED / 占用中改状态
+    delete:
+      tags: [beds]
+      summary: 删除床位（占用中拒绝）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+        '400':
+          description: 床位占用中
+
+  /api/v1/consents:
+    get:
+      tags: [consents]
+      summary: 同意台账
+      parameters:
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ConsentRecord' }
+    post:
+      tags: [consents]
+      summary: 登记同意（服务端算 SHA-256）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConsentPayload' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ConsentRecord' }
+        '400':
+          description: AGENT 类型缺 elderId / 枚举非法
+
+  /api/v1/consents/{id}/revoke:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    post:
+      tags: [consents]
+      summary: 撤销同意（只写 revokedAt，不删行）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ConsentRecord' }
+        '400':
+          description: 已撤销（二次撤销）
+
+  /api/v1/family-auths:
+    get:
+      tags: [family-auths]
+      summary: 家属授权列表
+      parameters:
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [ACTIVE, REVOKED, EXPIRED] }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/FamilyAuth' }
+    post:
+      tags: [family-auths]
+      summary: 授予家属可见
+      description: userId 必须是 FAMILY 类型账号；同一位家属对同一位老人只能有一条 ACTIVE 授权。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FamilyAuthGrant' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/FamilyAuthGrantResult' }
+        '400':
+          description: 账号不是 FAMILY / 已有 ACTIVE 授权
+
+  /api/v1/family-auths/{id}/scopes:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    get:
+      tags: [family-auths]
+      summary: 授权明细
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/FamilyAuthScope' }
+
+  /api/v1/family-auths/{id}/revoke:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    post:
+      tags: [family-auths]
+      summary: 撤销授权（status=REVOKED，生成列 is_active 变 NULL 释放唯一键）
+      responses:
+        '200':
+          description: 成功（实现返回 Map，含 status=REVOKED、revokedAt）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id: { type: integer, format: int64 }
+                          status: { type: string, enum: [REVOKED] }
+                          revokedAt: { type: string, format: date-time }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: X-Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, format: uuid }
+      description: 同键重放返回 409（IDEMPOTENT_REPLAY）
+    ElderId:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+
+  schemas:
+    ApiEnvelope:
+      type: object
+      properties:
+        code: { type: integer, example: 0 }
+        message: { type: string, example: ok }
+        data: {}
+      description: code 0 = 成功；40001 参数非法、40100 未认证、40300 无权限、40400 不存在、40901 幂等重放、50001 业务错误
+
+    PageOfElder:
+      type: object
+      properties:
+        total: { type: integer, example: 3 }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/Elder' }
+
+    BulkPoolResult:
+      type: object
+      description: 批量置公共池的结果（v4.9）
+      properties:
+        requested: { type: integer, description: 去重后的条数 }
+        cleared: { type: integer, description: 实际清空归属的条数 }
+        skipped: { type: integer, description: 本来就在公共池、因此跳过的条数 }
+
+    PageOfBed:
+      type: object
+      properties:
+        total: { type: integer, example: 6 }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/Bed' }
+
+    ElderCreate:
+      type: object
+      required: [elderNo, name]
+      properties:
+        elderNo: { type: string, maxLength: 32, example: SMK-16539 }
+        name: { type: string, maxLength: 64, example: 张秀兰 }
+        gender: { type: string, enum: [MALE, FEMALE, UNKNOWN], default: UNKNOWN }
+        birthDate: { type: string, format: date, example: '1940-01-01' }
+        idCard: { type: string, description: '明文入参，落库前加密', example: '510101194001011234' }
+        phone: { type: string, example: '13800001234' }
+        address: { type: string }
+        bloodType: { type: string }
+        careLevel: { type: string, enum: ['自理', '半失能', '失能', '特级'] }
+        allergies:
+          type: array
+          items: { type: string }
+        medicalHistory:
+          type: array
+          items: { type: string }
+        chronicDiseases:
+          type: array
+          items: { type: string }
+        remark: { type: string }
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 'v3.8 档案归属院区：0 = 显式落租户公共池（写 NULL）；>0 必须是本租户 ORG/CAMPUS 节点且在你的数据范围内（不存在/停用 400、不在范围 403），通过后归并到最近 ORG/CAMPUS；不传则 tenantWide 账号（如机构管理员）留空＝公共池，非 tenantWide 账号归到本人主组织'
+
+    ElderUpdate:
+      type: object
+      description: 全部可选；idCard/phone 传 null = 不改，传掩码值 = 400。
+      properties:
+        name: { type: string }
+        gender: { type: string, enum: [MALE, FEMALE, UNKNOWN] }
+        birthDate: { type: string, format: date }
+        idCard: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        address: { type: string }
+        bloodType: { type: string }
+        careLevel: { type: string, enum: ['自理', '半失能', '失能', '特级'] }
+        allergies:
+          type: array
+          items: { type: string }
+        medicalHistory:
+          type: array
+          items: { type: string }
+        chronicDiseases:
+          type: array
+          items: { type: string }
+        remark: { type: string }
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 'v3.8 改归属：0 = 置为公共池（在住档案 400）；>0 校验同上；**在住档案且目标院区 ≠ 床位院区 → 400「该档案在住，归属随床位走：请先转床或退院再改归属」**；不传 = 不改。入住/转床成功后归属自动跟随床位，退院保留归属'
+
+    Elder:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        elderNo: { type: string }
+        name: { type: string }
+        gender: { type: string, enum: [MALE, FEMALE, UNKNOWN] }
+        birthDate: { type: string, format: date }
+        age: { type: integer, description: 按 birthDate 现算 }
+        idCardMask: { type: string, example: '510101********1234' }
+        phoneMask: { type: string, example: '138****1234' }
+        address: { type: string }
+        bloodType: { type: string }
+        allergies: { type: array, items: { type: string } }
+        medicalHistory: { type: array, items: { type: string } }
+        chronicDiseases: { type: array, items: { type: string } }
+        status: { type: string, enum: [IN_CARE, LEFT, DECEASED] }
+        currentBedId: { type: integer, format: int64, nullable: true }
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 'v3.8 档案归属真相（`elderly_profiles.org_id`）：非空即按它判院区；空则按 currentBedId 推导兜底；两者都空 = 租户公共池。入住/转床后跟随目标床位院区，退院保留'
+        careLevel: { type: string }
+        admittedAt: { type: string, format: date-time, nullable: true }
+        dischargedAt: { type: string, format: date-time, nullable: true }
+        remark: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    ElderContactPayload:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 64 }
+        relation: { type: string, maxLength: 32, example: 女儿 }
+        phone: { type: string, example: '13800001234' }
+        isEmergency: { type: integer, enum: [0, 1], default: 0 }
+        priority: { type: integer, example: 1 }
+
+    ElderContact:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        name: { type: string }
+        relation: { type: string }
+        phoneMask: { type: string, example: '138****1234' }
+        isEmergency: { type: integer }
+        priority: { type: integer }
+        createdAt: { type: string, format: date-time }
+
+    BedCreate:
+      type: object
+      required: [roomNo, bedNo]
+      properties:
+        orgId: { type: integer, format: int64, description: 不传则用当前租户默认组织 }
+        roomNo: { type: string, maxLength: 32, example: R-16539 }
+        bedNo: { type: string, maxLength: 32, example: A-16539 }
+        bedType: { type: string, example: 护理床 }
+
+    BedUpdate:
+      type: object
+      properties:
+        roomNo: { type: string }
+        bedType: { type: string }
+        status: { type: string, enum: [IDLE, MAINTENANCE], description: 只接受这两个值 }
+
+    Bed:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        orgId: { type: integer, format: int64 }
+        roomNo: { type: string }
+        bedNo: { type: string }
+        bedType: { type: string }
+        status: { type: string, enum: [IDLE, OCCUPIED, MAINTENANCE] }
+        orgName:
+          type: string
+          description: 'v3.5 展示字段：床位所属院区名（org_id 沿组织树归到最近 ORG/CAMPUS 回查）；非表字段'
+
+    AdmissionPayload:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [ADMISSION, TRANSFER, LEAVE, DISCHARGE] }
+        toBedId: { type: integer, format: int64, description: 'ADMISSION / TRANSFER 必填' }
+        reason: { type: string, maxLength: 255 }
+
+    Admission:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        type: { type: string, enum: [ADMISSION, TRANSFER, LEAVE, DISCHARGE] }
+        fromBedId: { type: integer, format: int64, nullable: true }
+        toBedId: { type: integer, format: int64, nullable: true }
+        reason: { type: string }
+        operatedAt: { type: string, format: date-time }
+
+    AssessmentPayload:
+      type: object
+      required: [assessmentType, scaleCode, scaleVersion]
+      properties:
+        assessmentType: { type: string, enum: [ABILITY, SAFETY] }
+        scaleCode: { type: string, example: MZ_42195 }
+        scaleVersion: { type: string, example: V1.0 }
+        purpose: { type: string, enum: [ASSESSMENT, REVIEW, IMPORT], default: ASSESSMENT }
+        source: { type: string, enum: [NEW, IMPORT], default: NEW }
+        assessorId: { type: integer, format: int64 }
+        assessedAt: { type: string, format: date-time }
+        score: { type: string, description: '按字符串传入，落库 DECIMAL', example: '72.5' }
+        level: { type: string, description: '人工填的等级优先；留空且量表有分档规则（MZ_42195）时由服务端按总分自动判定', example: 半失能 }
+        riskItems: { type: object, description: 风险项 JSON，服务端校验后落库 }
+        conclusion: { type: string, example: 部分自理 }
+        validUntil: { type: string, format: date, description: 复评截止日, nullable: true }
+
+    Assessment:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        assessmentType: { type: string }
+        scaleCode: { type: string }
+        scaleVersion: { type: string }
+        purpose: { type: string }
+        versionNo: { type: integer, description: 同量表第几版，服务端自增 }
+        assessorId: { type: integer, format: int64 }
+        assessedAt: { type: string, format: date-time }
+        score: { type: number }
+        level: { type: string }
+        levelSource: { type: string, nullable: true, enum: [AUTO, MANUAL], description: 'v5.59（V11 列）：AUTO=按总分分档自动判定 / MANUAL=人工填写 / 缺省=V11 之前的历史记录' }
+        levelAuto: { type: boolean, nullable: true, description: 'v5.59 瞬态（不落库）：由 level_source 推导，true=AUTO' }
+        levelRule: { type: string, nullable: true, description: 'v5.59 瞬态（不落库）：分档规则原文，或“该量表未定义自动分档，等级需人工填写”' }
+        riskItems: { type: string, description: JSON 文本 }
+        conclusion: { type: string }
+        validUntil: { type: string, format: date }
+        source: { type: string }
+
+    ConsentPayload:
+      type: object
+      required: [subjectType, consentType, purpose, consentTextSnapshot]
+      properties:
+        subjectType: { type: string, enum: [ELDER, AGENT] }
+        subjectId: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64, description: 'AGENT 类型必填；0 = 机构级批量' }
+        consentType: { type: string, enum: [HEALTH_INFO, SENSITIVE, REGULATOR] }
+        purpose: { type: string, example: 健康信息处理 }
+        scope: { type: object, description: 同意范围 JSON }
+        consentVersion: { type: string, example: v2026.01 }
+        consentTextHash: { type: string, description: 不传时由服务端对 snapshot 算 SHA-256 }
+        consentTextSnapshot: { type: string, description: 同意书正文（不含敏感原文） }
+        consentedAt: { type: string, format: date-time }
+        channel: { type: string, enum: [PAPER, E_SIGN, APP], default: E_SIGN }
+        evidencePath: { type: string }
+
+    ConsentRecord:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        subjectType: { type: string }
+        subjectId: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        consentType: { type: string }
+        purpose: { type: string }
+        scope: { type: string, description: JSON 文本 }
+        consentVersion: { type: string }
+        consentTextHash: { type: string, description: SHA-256，64 位 }
+        consentTextSnapshot: { type: string }
+        consentedAt: { type: string, format: date-time }
+        channel: { type: string }
+        revokedAt: { type: string, format: date-time, nullable: true }
+        evidencePath: { type: string }
+        operatorId: { type: integer, format: int64 }
+
+    FamilyAuthGrant:
+      type: object
+      required: [elderId, userId]
+      properties:
+        elderId: { type: integer, format: int64 }
+        userId: { type: integer, format: int64, description: 必须是 FAMILY 类型账号 }
+        relation: { type: string, default: 家属 }
+        authScope:
+          type: object
+          description: 一次性写入的明细；也可后续单独追加
+          properties:
+            modules:
+              type: array
+              items: { type: string, example: profile }
+            permissions:
+              type: array
+              items: { type: string, enum: [READ, WRITE] }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }
+
+    FamilyAuthGrantResult:
+      type: object
+      properties:
+        authorizationId: { type: integer, format: int64 }
+        scopeIds:
+          type: array
+          items: { type: integer, format: int64 }
+
+    FamilyAuth:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        userId: { type: integer, format: int64 }
+        relation: { type: string }
+        authScope: { type: string, description: 落库为 JSON 文本 }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }
+        status: { type: string, enum: [ACTIVE, REVOKED, EXPIRED] }
+        grantedBy: { type: integer, format: int64 }
+        grantedAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time, nullable: true }
+
+    FamilyAuthScope:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        authorizationId: { type: integer, format: int64 }
+        scopeType: { type: string, enum: [MODULE, FIELD, RECORD, TIME] }
+        scopeKey: { type: string, example: profile }
+        permission: { type: string, enum: [READ, WRITE] }
+        validFrom: { type: string, format: date }
+        validUntil: { type: string, format: date, nullable: true }

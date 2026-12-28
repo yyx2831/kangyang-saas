@@ -1,0 +1,495 @@
+openapi: 3.1.0
+info:
+  title: 康养 SaaS · L1e 院区范围（床位管理 + 院区报表 + 入住写路径）
+  version: v4.6
+  description: |
+    本文件描述 v3.5 相对 v2.7 的增量：把院区数据范围从「任务 + 档案读路径」铺到「床位管理」与「院区报表」，
+    并新增一个只读聚合接口 GET /api/v1/reports/campus-overview；v3.6 再给该接口加时间维度与 CSV 导出。
+    未列出的接口沿用 l1a-elder.yaml（beds 的 CRUD 形状不变）、l1d-org-scope.yaml、l1b-care.yaml 等。
+
+    床位口径变化（v3.5）：
+    - 床位**不再**因为「有 data.bed.manage 就全租户放行」而豁免范围。床位是院区里的物理资源，
+      院区管理员不该看/改别院区的床。
+    - 全量可见**只**来自 roles.data_scope_type = 'ALL'（tenantWide）。
+    - 范围账号（ORG / SELF / UPWARD / CUSTOM）一律按「床位所在组织沿 organizations.path 向上归到最近的
+      ORG/CAMPUS 节点」求 campus_of_bed，再与可见院区集做 **id 精确比对**；不使用 path 前缀放行。
+    - 无 ORG/CAMPUS 上级的床位（组织树异常）视为不在任何院区，范围账号一律 403，不做默认放行。
+    - ORG_ADMIN 在 seed 里被显式写为 data_scope_type='ALL'（原来依赖默认值），因此机构管理员仍是全量；
+      院区管理员由新角色 CAMPUS_ADMIN(data_scope_type='ORG') 承担，示例账号 DEMO/campus2 绑二院区(org 4)、
+      只授 data.bed.manage。
+
+    床位接口的行为（形状不变，语义加范围）：
+    - GET /api/v1/beds：范围账号在 SQL 层加条件「campus_of_bed(b.org_id) ∈ 可见院区集」；每行带 orgName。
+    - GET /api/v1/beds/{id}：跨院区 403「该床位属于其他院区，不在你的数据范围」。
+    - PATCH /api/v1/beds/{id}、DELETE /api/v1/beds/{id}：同上 403（先校验再动库）。
+    - POST /api/v1/beds：orgId 必须落在可见院区集内，否则 403「该组织不属于你所在院区，不能在这里建床位」。
+
+    报表口径：
+    - 床位按 campus_of_bed 归集；在住人数按 elderly_profiles.current_bed_id → 床位 → 院区归集；
+      任务按 care_tasks.org_id → 院区归集。
+    - 没挂院区的任务（care_tasks.org_id 为空 = 租户公共池）不进任何院区行，用 totals.taskUnassigned
+      单独报出，保证「院区行之和 + 公共池 = 总数」可核对。
+    - tenantWide=false 时 orgs 只含 scopeOrgIds 里的院区；tenantWide=true 时含租户全部 ORG/CAMPUS 节点。
+    - 权限点复用 data.bed.manage（不新增功能码，避免套餐功能目录连锁改动）。
+
+    报表时间维度（v3.6）：
+    - GET /api/v1/reports/campus-overview 增加可选查询参数 from / to（yyyy-MM-dd，to 当天含）。
+    - 区间只作用于「能按时间算」的字段：任务按 care_tasks.created_at；入住/退院按
+      resident_stay_records.operated_at（ADMISSION 归 to_bed_id 的床所在院区、DISCHARGE 归 from_bed_id，
+      TRANSFER/LEAVE 不计——转床不产生新在住、暂离仍占床）。
+    - 床位四态与在住人数是**当前快照**，不受区间影响；响应 range.scope 给人话说明，前端直接展示，
+      避免把快照读成历史。
+    - from 晚于 to → 400「from 不能晚于 to」；格式非法 → 400「from 必须是 yyyy-MM-dd 格式的日期」。
+    - 每行与 totals 增加 admissionCount / dischargeCount；新增 range{from,to,applied,scope}。
+    - 实现细节：to 当天含用 to+1 天 atStartOfDay 做上界（不写 date() 包列，否则索引失效）。
+
+    报表导出（v3.6）：
+    - GET /api/v1/reports/campus-overview/export：与页面**同一份聚合**（服务端直接复用 campusOverview 的结果再序列化），
+      Content-Type: text/csv;charset=UTF-8（带 UTF-8 BOM，Excel 双击不乱码），
+      Content-Disposition: attachment; filename="campus-report-{tenantId}-{span}.csv"（无区间 span=all），
+      额外响应头 X-Report-Rows 给数据行数；写一条 action=report.campus.export 审计。
+    - 表头 15 列：院区ID,院区,类型,床位,空闲,占用,维护,使用率(%),在住,任务,待完成,已完成,已跳过,区间入住,区间退院；
+      之后依次是院区行、合计行、以 "# " 开头的两条注释（口径说明与公共池说明）。
+    - 权限与范围同 JSON 版（data.bed.manage + 院区范围）；无权限点 403，无 token 401。
+
+    报表趋势（v3.9）：
+    - 新增只读聚合 GET /api/v1/reports/campus-trend：按日/周分桶，看随时间变化的「新开任务 + 完成率」
+      与「入住/退院 + 在住曲线」。**区间必填**（from/to 都要）——趋势没有区间就不成立。
+    - groupBy 只有 DAY（默认）/ WEEK；WEEK = 自 from 起每 7 天一个桶（末桶可不足 7 天），不是 ISO 自然周。
+      桶数上限 120，超了 400。
+    - 时间口径沿用 v3.6：任务按 created_at、入住/退院按 operated_at 入桶；床位与在住是当前快照，不分桶。
+    - 在住曲线**由入住/退院流水反推**（累计 ADMISSION − DISCHARGE），因为库里没有按日的床位占用快照；
+      totals.residentSnapshot 是按档案当前床位算的真实在住，residentDrift = 快照 − 流水末值，页面显式展示。
+    - 任务完成率 = 桶内 DONE / 桶内新开（含 SKIPPED，分母是「这桶开了多少活」）；桶内 0 任务时记 null，
+      不拿 0% 冒充。
+    - orgId 可选：钉一个 ORG/CAMPUS（先归并到最近院区节点）。不存在/停用 400、不在本人范围 403、
+      0 或负数 400。不传 = 统计本人范围内全部院区。
+    - 公共池任务（org_id 为空/0）不进任何桶，单列 totals.taskUnassigned；权限复用 data.bed.manage
+      （未新增功能码），审计 action=report.campus.trend。
+
+    趋势按院区并列 + 趋势 CSV（v4.5）：
+    - GET /api/v1/reports/campus-trend 增加 campuses 数组：未钉 orgId 时，按数据范围内**每个 ORG/CAMPUS 节点**
+      各算一条与合计同结构的桶序列（钉了院区就只有一条，与合计等价）。合计与各院区共用同一段聚合与同一套入桶规则，
+      因此「Σ各院区 taskTotal + totals.taskUnassigned = totals.taskTotal」与「Σ各院区 residentEnd = totals.residentEnd」
+      必然成立（冒烟逐桶核对）。
+    - series 的 totals **没有** taskUnassigned：公共池任务（org_id 为空/0）不进任何院区。
+    - 序列条数上限 12（MAX_TREND_SERIES）；超过时只返回前 12 条并置 range.seriesTruncated = true。
+    - 新增 GET /api/v1/reports/campus-trend/export：竖表 CSV，一行 = 一个桶 × 一个范围（合计行在前，之后每院区一组），
+      14 列（范围,院区ID,院区,桶起始,桶结束,新开任务,已完成,待完成,已跳过,完成率(%),入住,退院,净变化,期末在住）；
+      UTF-8 带 BOM，Content-Disposition 文件名 campus-trend-{tenantId}-{from}-{to}-{group}[-org{id}].csv，
+      额外响应头 X-Report-Rows；末尾两条 "#" 注释写明口径与公共池。权限、参数与 JSON 版一致。
+
+    在住按日快照留档（v4.6）：
+    - 新增表 occupancy_snapshots（V7 迁移，唯一键 tenant_id+campus_id+snapshot_date）：
+      resident_count 与 bed_total/bed_idle/bed_occupied/bed_maintenance 按院区按日留一行，source 记来源。
+    - 新增 POST /api/v1/reports/occupancy-snapshot：按调用者数据范围记录「今天」，source=SNAPSHOT；
+      每天 23:55 由 OccupancySnapshotJob 自动跑一遍（cron 可配、可关）。
+    - 新增 POST /api/v1/reports/occupancy-snapshot/backfill?from=&to=：用入住/退院流水回填历史，
+      source=BACKFILL；to 必须早于今天（今天及以后留给实测）、区间 ≤120 天；bed_* 一律 0（床位状态没有历史）。
+    - 回填**永不覆盖**实测：upsert 逐列判定，撞上 source=SNAPSHOT 的行时整行原样保留。
+    - GET /reports/campus-trend 的每个桶新增 residentSource：该范围所有节点在桶末日都有快照行才用快照，
+      否则退回流水反推；totals 也带 residentSource 与 snapshotBuckets（含回填行、有留档的桶数）。
+    - CSV 列数不变（14 列），尾注补一句来源说明。
+
+    入住写路径（v3.6，详见 l1a-elder.yaml 的入住段）：admit/transfer/leave/discharge 对「老人归属院区」
+    与「目标床位院区」双向判范围，跨院区一律 403；不沿用档案读路径「有 data.elder.manage 就豁免」的口径。
+
+    错误码沿用：40001 PARAM_INVALID(400) / 40300 FORBIDDEN(403) / 40400 NOT_FOUND(404) / 50001 BIZ_ERROR(400)
+servers:
+  - url: http://127.0.0.1:38080
+tags:
+  - name: reports
+    description: 院区报表（只读聚合，权限 data.bed.manage + 叠加院区范围）
+paths:
+  /api/v1/reports/campus-overview:
+    get:
+      tags: [reports]
+      summary: 院区总览（每院区一行 + 合计，可选时间区间）
+      description: |
+        权限：data.bed.manage。只读，不写库，不产生审计以外的副作用（写一条 action=report.campus 的审计）。
+        返回当前 token 数据范围下的院区行与合计；范围账号只看到自己的院区，ALL 账号看到全部。
+        from/to 只影响任务与入住/退院计数，床位与在住始终是当前快照。
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+          description: 起始日（含），yyyy-MM-dd。与 to 必须同时给，否则视为无区间
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+          description: 结束日（含），yyyy-MM-dd；服务端按 to+1 天 00:00 做上界
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CampusOverview' }
+        '400':
+          description: from/to 格式非法或 from 晚于 to（ERROR 40001 PARAM_INVALID）
+        '403':
+          description: 无 data.bed.manage（ERROR 40300 FORBIDDEN）
+  /api/v1/reports/campus-trend:
+    get:
+      tags: [reports]
+      summary: 院区趋势（按日/周分桶的在住曲线与任务完成率）
+      description: |
+        权限：data.bed.manage（与总览同一权限点，未新增功能码），只读，写一条 action=report.campus.trend 的审计。
+        from/to 必填；缺失、格式非法、from 晚于 to 一律 400。groupBy 只支持 DAY/WEEK（大小写不敏感）。
+        桶数超过 120 → 400。orgId 不传 = 本人范围内全部院区；传了就只统计该院区（越权 403、不存在 400）。
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+          description: 起始日（含），yyyy-MM-dd；必填
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+          description: 结束日（含），yyyy-MM-dd；服务端按 to+1 天 00:00 做上界；必填
+        - name: groupBy
+          in: query
+          required: false
+          schema: { type: string, enum: [DAY, WEEK], default: DAY }
+          description: DAY = 一天一桶；WEEK = 自 from 起每 7 天一个桶（末桶可不足 7 天）
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+          description: 钉一个 ORG/CAMPUS（服务端归并到最近的 ORG/CAMPUS 节点）；不传 = 范围内全部院区；0/负数 400
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CampusTrend' }
+        '400':
+          description: 缺 from/to、日期非法、from 晚于 to、groupBy 非 DAY/WEEK、桶数 > 120、orgId 不存在或非正
+        '403':
+          description: 无 data.bed.manage（ERROR 40300 FORBIDDEN）或 orgId 不在本人数据范围
+  /api/v1/reports/campus-overview/export:
+    get:
+      tags: [reports]
+      summary: 院区总览 CSV 导出（与页面同一份聚合数）
+      description: |
+        权限：data.bed.manage（同 JSON 版）。返回 text/csv 附件，带 UTF-8 BOM。
+        查询参数与 JSON 版完全一致（from/to 可选），导出内容与同一时刻页面看到的聚合数一致。
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+      responses:
+        '200':
+          description: CSV 文件（15 列表头 + 院区行 + 合计行 + 两条 "#" 注释）
+          headers:
+            X-Report-Rows:
+              schema: { type: integer }
+              description: 数据行数（不含表头与注释）
+          content:
+            text/csv:
+              schema: { type: string }
+        '403':
+          description: 无 data.bed.manage（ERROR 40300 FORBIDDEN）
+  /api/v1/reports/campus-trend/export:
+    get:
+      tags: [reports]
+      summary: 趋势 CSV 导出（竖表：一行 = 一个桶 × 一个范围）
+      description: |
+        权限与查询参数与 JSON 版完全一致（from/to 必填、groupBy DAY/WEEK、orgId 可选）。
+        合计行（范围=合计、院区ID 空、院区=全部院区）在前，之后每个院区一组同样的桶行，便于 Excel 按「院区」列透视或画多条线。
+        与页面的 campuses 是同一份聚合，不会出现两个数。写一条 action=report.campus.trend.export 审计。
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+        - name: groupBy
+          in: query
+          required: false
+          schema: { type: string, enum: [DAY, WEEK], default: DAY }
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: CSV 文件（14 列表头 + 桶 × (合计 + 每院区) 行 + 两条 "#" 注释）
+          headers:
+            X-Report-Rows:
+              schema: { type: integer }
+              description: 数据行数（不含表头与注释）
+          content:
+            text/csv:
+              schema: { type: string }
+        '400':
+          description: 缺 from/to、日期非法、from 晚于 to、groupBy 非 DAY/WEEK、桶数 > 120、orgId 不存在或非正
+        '403':
+          description: 无 data.bed.manage（ERROR 40300 FORBIDDEN）或 orgId 不在本人数据范围
+  /api/v1/reports/occupancy-snapshot:
+    post:
+      tags: [reports]
+      summary: 记录今日在住快照（按调用者数据范围逐院区写一行）
+      description: |
+        权限：data.bed.manage。写入 occupancy_snapshots，source=SNAPSHOT，同一院区同日重复调用为原地更新（幂等）。
+        nodes/written 都是调用者范围内的院区数。写一条 action=report.occupancy.record 的审计。
+        定时任务 OccupancySnapshotJob 每天 23:55 走同一方法（kangyang.report.occupancy-cron / -enabled 可配）。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/OccupancySnapshotResult' }
+        '403':
+          description: 无 data.bed.manage（ERROR 40300 FORBIDDEN）
+  /api/v1/reports/occupancy-snapshot/backfill:
+    post:
+      tags: [reports]
+      summary: 用入住/退院流水回填历史在住（只补今天之前）
+      description: |
+        权限：data.bed.manage。逐日逐院区写入 source=BACKFILL 的行，bed_* 一律 0（床位状态没有历史）。
+        to 必须早于今天，否则 400；区间 ≤120 天。撞上 source=SNAPSHOT 的行**不覆盖**（整行保留实测值）。
+        写一条 action=report.occupancy.backfill 的审计。
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+          description: 起始日（含）
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+          description: 结束日（含）；必须早于今天
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/OccupancySnapshotResult' }
+        '400':
+          description: 缺 from/to、日期非法、from 晚于 to、to 不早于今天、区间超过 120 天
+        '403':
+          description: 无 data.bed.manage（ERROR 40300 FORBIDDEN）
+components:
+  schemas:
+    ApiResult:
+      type: object
+      description: 统一响应壳（与 core-account.yaml 同形，此处只保留本接口需要的字段）
+      properties:
+        code: { type: integer, description: 0 表示成功 }
+        message: { type: string }
+    ResidentSource:
+      type: string
+      enum: [SNAPSHOT, BACKFILL, MIXED, DERIVED]
+      description: |
+        在住值的来源（v4.6）。SNAPSHOT=该范围所有节点桶末日都有实测行；BACKFILL=都有行但来源是回填；
+        MIXED=都有行但两种来源混着；DERIVED=没有覆盖，由入住/退院流水反推。
+    OccupancySnapshotResult:
+      type: object
+      description: 两个写端点的统一响应（记录返回 date/source；回填额外返回 days）
+      properties:
+        date: { type: string, description: 记录的是哪一天（仅 record 端点） }
+        from: { type: string, description: 回填起始日（仅 backfill 端点） }
+        to: { type: string, description: 回填结束日（仅 backfill 端点） }
+        days: { type: integer, description: 覆盖天数（仅 backfill 端点） }
+        source: { $ref: '#/components/schemas/ResidentSource' }
+        nodes: { type: integer, description: 写入的院区数（受调用者数据范围约束） }
+        written: { type: integer, description: 实际写到的行数（回填 = days × nodes） }
+    CampusReportRange:
+      type: object
+      description: 本次响应的时间区间口径（v3.6）
+      properties:
+        from: { type: string, nullable: true, description: 起始日 yyyy-MM-dd；无区间为 null }
+        to: { type: string, nullable: true, description: 结束日 yyyy-MM-dd；无区间为 null }
+        applied: { type: boolean, description: from/to 均给且合法时为 true，否则 false（全量累计） }
+        scope:
+          type: string
+          description: 一句人话，说明哪些字段吃区间、哪些是当前快照；前端直接展示
+    CampusOverview:
+      type: object
+      properties:
+        tenantWide:
+          type: boolean
+          description: 调用者的范围是否覆盖整租户（data_scope_type=ALL 或没有组织绑定）
+        scopeOrgIds:
+          type: array
+          description: 调用者可见的院区 id（tenantWide 时也给出解析结果，便于前端展示）
+          items: { type: integer, format: int64 }
+        orgs:
+          type: array
+          items: { $ref: '#/components/schemas/CampusReportOrg' }
+        totals:
+          $ref: '#/components/schemas/CampusReportTotals'
+        range:
+          $ref: '#/components/schemas/CampusReportRange'
+    CampusReportOrg:
+      type: object
+      properties:
+        orgId: { type: integer, format: int64 }
+        orgName: { type: string }
+        orgType: { type: string, enum: [ORG, CAMPUS], description: 机构根 / 院区 }
+        bedTotal: { type: integer }
+        bedIdle: { type: integer }
+        bedOccupied: { type: integer }
+        bedMaintenance: { type: integer }
+        bedUsageRate: { type: number, description: 占用 / 总数，已四舍五入到 0.1；总数为 0 时为 0 }
+        residentCount: { type: integer, description: 当前床位落在本院区的在住档案数（快照，不受区间影响） }
+        taskTotal: { type: integer, description: 区间内创建的任务数；无区间为全量 }
+        taskPending: { type: integer }
+        taskDone: { type: integer }
+        taskSkipped: { type: integer }
+        admissionCount: { type: integer, description: 区间内落入本院区的入住次数（ADMISSION 按 to_bed_id 归属） }
+        dischargeCount: { type: integer, description: 区间内落入本院区的退院次数（DISCHARGE 按 from_bed_id 归属） }
+    CampusReportTotals:
+      type: object
+      properties:
+        orgCount: { type: integer }
+        bedTotal: { type: integer }
+        bedIdle: { type: integer }
+        bedOccupied: { type: integer }
+        bedMaintenance: { type: integer }
+        bedUsageRate: { type: number }
+        residentCount: { type: integer }
+        taskTotal: { type: integer }
+        taskPending: { type: integer }
+        taskDone: { type: integer }
+        taskSkipped: { type: integer }
+        taskUnassigned:
+          type: integer
+          description: org_id 为空/0 的租户公共池任务数，不计入任何院区行（同样受区间约束）
+        admissionCount: { type: integer }
+        dischargeCount: { type: integer }
+    CampusTrendRange:
+      type: object
+      description: 趋势的分桶口径（v3.9）；applied 恒为 true（趋势必须带区间）
+      properties:
+        from: { type: string, description: 起始日 yyyy-MM-dd }
+        to: { type: string, description: 结束日 yyyy-MM-dd }
+        applied: { type: boolean, const: true }
+        groupBy: { type: string, enum: [DAY, WEEK] }
+        seriesTruncated:
+          type: boolean
+          description: v4.5：院区数超过上限（12）时 campuses 只给了前 12 条，此标记为 true
+        scope:
+          type: string
+          description: 一句人话，说明入桶方式、在住曲线的推算口径、按院区并列与按周规则；前端直接展示
+    CampusTrendBucket:
+      type: object
+      description: 一个桶（按日一天；按周 7 天，末桶可不足 7 天）
+      properties:
+        label: { type: string, description: 桶起始日 yyyy-MM-dd（按周是该桶第一天，未必是周一） }
+        from: { type: string }
+        to: { type: string, description: 桶末日（含） }
+        taskTotal: { type: integer, description: 桶内新开的任务数（含已跳过） }
+        taskDone: { type: integer }
+        taskPending: { type: integer }
+        taskSkipped: { type: integer }
+        taskDoneRate:
+          type: number
+          nullable: true
+          description: 已完成 / 新开，四舍五入到 0.1；桶内没有任务时为 null（不拿 0 冒充）
+        admissionCount: { type: integer }
+        dischargeCount: { type: integer }
+        netChange: { type: integer, description: 入住 − 退院；正数表示这桶净增在住 }
+        residentEnd:
+          type: integer
+          description: 截至桶末的在住；有快照覆盖时取该桶末日快照，否则由流水反推（累计入住 − 累计退院），来源见 residentSource
+        residentSource:
+          $ref: '#/components/schemas/ResidentSource'
+    CampusTrendTotals:
+      type: object
+      properties:
+        bucketCount: { type: integer }
+        taskTotal: { type: integer }
+        taskDone: { type: integer }
+        taskDoneRate: { type: number, nullable: true }
+        taskUnassigned: { type: integer, description: 区间内 org_id 为空/0 的公共池任务数，不计入任何桶 }
+        admissionCount: { type: integer }
+        dischargeCount: { type: integer }
+        residentStart: { type: integer, description: 区间起点之前的净在住（ADMISSION − DISCHARGE），趋势起始水位 }
+        residentEnd: { type: integer, description: 末桶的期末在住（有快照优先取快照，否则流水反推） }
+        residentSnapshot: { type: integer, description: 按档案当前床位算的真实在住（快照） }
+        residentDrift: { type: integer, description: residentSnapshot − residentEnd；0 表示末值与档案当前床位吻合 }
+        residentSource:
+          $ref: '#/components/schemas/ResidentSource'
+        snapshotBuckets:
+          type: integer
+          description: v4.6：区间内「用了留档行（SNAPSHOT 或 BACKFILL）」的桶数，别名 coveredBuckets 更准
+    CampusTrendSeriesTotals:
+      type: object
+      description: 按院区并列时每条序列的合计（v4.5）；**没有** taskUnassigned——公共池任务不进任何院区
+      properties:
+        bucketCount: { type: integer }
+        taskTotal: { type: integer }
+        taskDone: { type: integer }
+        taskDoneRate: { type: number, nullable: true }
+        admissionCount: { type: integer }
+        dischargeCount: { type: integer }
+        residentStart: { type: integer }
+        residentEnd: { type: integer }
+        residentSnapshot: { type: integer }
+        residentDrift: { type: integer }
+        residentSource:
+          $ref: '#/components/schemas/ResidentSource'
+        snapshotBuckets: { type: integer }
+    CampusTrendSeries:
+      type: object
+      description: 一条院区曲线（v4.5）：与合计同结构的桶序列，供前端并列展示与 CSV 按院区分组
+      properties:
+        orgId: { type: integer, format: int64 }
+        orgName: { type: string }
+        orgType: { type: string, enum: [ORG, CAMPUS] }
+        buckets:
+          type: array
+          items: { $ref: '#/components/schemas/CampusTrendBucket' }
+        totals: { $ref: '#/components/schemas/CampusTrendSeriesTotals' }
+    CampusTrend:
+      type: object
+      properties:
+        tenantWide: { type: boolean, description: 调用者范围是否覆盖整租户 }
+        scopeOrgIds:
+          type: array
+          items: { type: integer, format: int64 }
+        orgId: { type: integer, format: int64, nullable: true, description: 钉死的院区 id；null 表示范围内全部 }
+        orgName: { type: string, nullable: true }
+        groupBy: { type: string, enum: [DAY, WEEK] }
+        buckets:
+          type: array
+          items: { $ref: '#/components/schemas/CampusTrendBucket' }
+        totals: { $ref: '#/components/schemas/CampusTrendTotals' }
+        campuses:
+          type: array
+          description: v4.5 按院区并列：钉院区时只有一条（与合计等价），未钉时是范围内每个 ORG/CAMPUS 各一条
+          items: { $ref: '#/components/schemas/CampusTrendSeries' }
+        range: { $ref: '#/components/schemas/CampusTrendRange' }

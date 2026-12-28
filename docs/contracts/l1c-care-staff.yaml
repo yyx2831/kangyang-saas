@@ -1,0 +1,281 @@
+openapi: 3.1.0
+info:
+  title: 康养 SaaS · L1c 护理员执行侧补充契约
+  version: v2.5
+  description: |
+    本文件只描述 L1c 在 L1b 契约之上新增/变更的部分，不重复 L1b 已定义的计划、记录、附件接口。
+    完整外壳（ApiEnvelope / 错误码）见 l1b-care.yaml。
+
+    权限分层（同一批接口，两个权限点，靠服务层收窄）：
+    - data.care.manage：ORG_ADMIN（机构管理员 / 护士长）。全量可见，可建计划、派单、删除、代完成、查派单目录。
+    - data.care.execute：CARE_STAFF（护理员，data_scope_type=SELF）。只见「自己名下 ∪ 未指派且 PENDING 的抢单池」，
+      可接单 / 完成 / 跳过；不能建任务、不能删除、看不到他人已接的单。
+    - 档案读（GET /api/v1/elders、GET /api/v1/elders/{id}）放宽为上面任一权限点命中即可（护理员需读过敏史与护理等级）。
+      档案写仍只归 data.elder.manage。
+
+    收窄规则（服务层执行，不信任客户端参数）：持有 manage 时按请求参数原样查询；不持 manage 时，
+    列表强制 ``executor_id = 当前用户 OR (executor_id IS NULL AND status = 'PENDING')``，请求里传的 executorId 一律忽略。
+
+    院区范围（v2.6 起）：抢单池在上述条件之上再叠加「org_id 为空或 ∈ 调用者可见组织集」，跨院区查详情/接单 403；
+    本文件不再描述该层，增量与展示字段见 l1d-org-scope.yaml。
+
+    错误码：40001 PARAM_INVALID(400) / 40100 UNAUTHORIZED(401) / 40300 FORBIDDEN(403) / 40400 NOT_FOUND(404) / 50001 BIZ_ERROR(400)
+servers:
+  - url: http://127.0.0.1:38080
+tags:
+  - name: care-tasks
+    description: 照护任务（manage 或 execute，范围由服务层收窄）
+  - name: care-executors
+    description: 派单目录（仅 manage）
+
+paths:
+  /api/v1/care-tasks:
+    get:
+      tags: [care-tasks]
+      summary: 任务列表（分页 + 班次日期 + 老人 + 执行人 + 状态）
+      description: |
+        权限：data.care.manage 或 data.care.execute。
+        execute 可见集 = 自己名下任务 ∪ 未指派且 PENDING 的任务（抢单池）。v2.6 起抢单池再按院区收窄（见 l1d-org-scope.yaml）。
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 10 }
+        - name: shiftDate
+          in: query
+          schema: { type: string, format: date }
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: executorId
+          in: query
+          description: 仅 manage 生效；execute 调用时该参数被忽略
+          schema: { type: integer, format: int64 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, DONE, SKIPPED] }
+      responses:
+        '200':
+          description: 成功，data 为分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfCareTask' }
+        '403':
+          description: 既非 manage 也非 execute
+    post:
+      tags: [care-tasks]
+      summary: 派发任务（含可选 executorId）
+      description: |
+        权限仅 data.care.manage。executorId 为空即进抢单池，由护理员在移动端接单。
+        idempotencyKey 不传则服务端按「计划+老人+日期+时段+内容」派生 T- 前缀键（详见 l1b-care.yaml）。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskCmd' }
+      responses:
+        '200':
+          description: 成功，data 为创建的 CareTask
+        '403':
+          description: 护理员调用（缺少 data.care.manage）
+
+  /api/v1/care-tasks/executors:
+    get:
+      tags: [care-executors]
+      summary: 本租户可派单人员目录
+      description: |
+        权限仅 data.care.manage。返回本租户持有 data.care.execute 且 status=1、未逻辑删除的账号，按 id 升序，
+        用于管理侧派单下拉。护理员调用返回 403。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/CareExecutor' }
+        '403':
+          description: 缺少 data.care.manage
+
+  /api/v1/care-tasks/{id}/claim:
+    post:
+      tags: [care-tasks]
+      summary: 接单（CAS，抢单池任务认领到自己名下）
+      description: |
+        权限：data.care.manage 或 data.care.execute。无请求体。
+
+        行为：
+        - 任务不存在 → 404。
+        - 任务已是自己名下 → 幂等返回当前任务（200）。
+        - 任务已被他人接单 → 403「该任务已被他人接单」。
+        - 任务非 PENDING → 400（已完成/已跳过不能再接）。
+        - 并发：``UPDATE ... SET executor_id = 当前用户 WHERE id = ? AND executor_id IS NULL``，
+          影响 0 行即 403「该任务刚被他人接单」。两人同点只有一个成功。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功，data 为接单后的 CareTask（executorId = 当前用户）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTask' }
+        '400':
+          description: 任务状态不是 PENDING
+        '403':
+          description: 已被他人接单（或本身不属当前租户）
+        '404':
+          description: 任务不存在
+
+  /api/v1/care-tasks/{id}/done:
+    post:
+      tags: [care-tasks]
+      summary: 完成任务（同事务生成护理记录并回填 recordId）
+      description: |
+        权限：data.care.manage 或 data.care.execute。
+        - 任务仍处于未指派（executor_id 为空）→ 400「这条任务还没人执行，请先接单」。
+        - 任务属于他人 → 403。
+        - 任务非 PENDING → 400。
+        - 成功时同事务写入护理记录，``care_records.source`` 取自请求 source（APP/WEB/IMPORT，缺省 WEB）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskDone' }
+      responses:
+        '200':
+          description: 成功，data.status=DONE、data.recordId 指向新建记录
+        '400':
+          description: 未接单 / 状态非 PENDING / 类别或 source 枚举非法
+        '403':
+          description: 非本人任务
+
+  /api/v1/care-tasks/{id}/skip:
+    post:
+      tags: [care-tasks]
+      summary: 跳过任务（只改状态，不生成记录，不收集原因）
+      description: |
+        权限：data.care.manage 或 data.care.execute。未指派 → 400「请先接单」；他人任务 → 403；非 PENDING → 400。
+        care_tasks 无 reason 列，跳过原因暂不留痕（已知限制）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功，data.status=SKIPPED
+        '400':
+          description: 未接单 / 状态非 PENDING
+        '403':
+          description: 非本人任务
+
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 可选；不传则服务端派生
+      schema: { type: string, maxLength: 64 }
+
+  schemas:
+    ApiEnvelope:
+      type: object
+      properties:
+        code: { type: integer, description: 0 为成功 }
+        message: { type: string }
+        data: {}
+
+    PageOfCareTask:
+      type: object
+      properties:
+        total: { type: integer, format: int64 }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/CareTask' }
+
+    CareTask:
+      type: object
+      description: 字段与 L1b 一致，此处列出被 L1c 用到的关键字段
+      properties:
+        id: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        planId: { type: integer, format: int64, nullable: true }
+        elderId: { type: integer, format: int64 }
+        executorId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 为空表示未指派（抢单池）
+        shiftDate: { type: string, format: date }
+        timeSlot: { type: string, enum: [早, 中, 晚, 夜间], nullable: true }
+        content: { type: string }
+        status: { type: string, enum: [PENDING, DONE, SKIPPED] }
+        doneAt: { type: string, format: date-time, nullable: true }
+        recordId: { type: integer, format: int64, nullable: true }
+
+    CareTaskCmd:
+      type: object
+      required: [elderId, shiftDate, content]
+      properties:
+        elderId: { type: integer, format: int64 }
+        planId: { type: integer, format: int64, nullable: true }
+        executorId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 为空即进抢单池
+        orgId: { type: integer, format: int64, nullable: true }
+        shiftDate: { type: string, format: date }
+        timeSlot: { type: string, enum: [早, 中, 晚, 夜间] }
+        content: { type: string, maxLength: 255 }
+
+    CareTaskDone:
+      type: object
+      properties:
+        note:
+          type: string
+          description: 追加到记录内容尾部（用「；」连接任务原文）
+        category: { type: string, enum: [生活照料, 护理, 安全, 文娱] }
+        attachments: {}
+        source:
+          type: string
+          enum: [APP, WEB, IMPORT]
+          description: 移动端传 APP，不传默认 WEB
+          default: WEB
+
+    CareExecutor:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        real_name: { type: string }

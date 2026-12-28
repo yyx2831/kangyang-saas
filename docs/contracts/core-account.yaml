@@ -1,0 +1,1070 @@
+openapi: 3.1.0
+info:
+  title: 养老康养 SaaS · core 模块（账号 / 角色 / 权限点）
+  version: v4.4
+  description: |
+    L0 内核的首批业务接口。租户由 JWT 的 tid 决定，路径里不出现 tenantId；
+    跨租户访问在拦截器层直接 403，行级隔离由 MyBatis-Plus 插件兜底。
+    权限点：账号组要求 core.user.manage，角色组与权限点目录要求 core.role.manage。
+    v3.7 增补 `/api/v1/roles/{id}/scope` 的 GET / PUT（角色数据范围读写，取代「只能改 data_scope_type、明细只能手改库」）。
+    v4.0 增补 `/api/v1/users/org-candidates`（账号「组织语境」候选目录，与角色「数据范围」共用一份 SQL 口径），
+    并给 `PUT /api/v1/users/{id}/roles` 的 orgId 加四道校验（非负 / 节点存在 / 未停用 / 类型只能是 ORG|CAMPUS），
+    范围外绑人返回 403；`User` 增 `orgBindings`（账号已绑语境的摘要，列表与详情都带）。
+    v4.1 增补 `POST /api/v1/users/{id}/roles/move`（跨语境原子改绑：清源语境 + 并入目标语境，目标取并集不覆盖；
+    目标走四道校验、源只校验「存在 + 在自己范围内」，任一端 org 0 → 400）。
+    v4.2 增补 `GET /api/v1/users/{id}/role-grants`（授权来源 / 授予时间 / 生效期 / 状态），
+    给 `PUT /api/v1/users/{id}/roles` 加可选 `effectiveFrom`/`effectiveTo`（整批一个区间，左闭右开），
+    并把「生效期」真正接进权限点与数据范围判定（过期/未来授权只保留行、不生效）；改绑搬移时保留原授权期与来源。
+    v4.3 只改写法、不加路径（仍 13 路径 / 17 schema）：`PUT /api/v1/users/{id}/roles` 的响应 `effectiveFrom`/`effectiveTo`
+    改为**归一后的** `yyyy-MM-dd HH:mm:ss`（不再是原样回请求串；ISO 入参也回这个格式），与 `/role-grants` 明细同口径；
+    前端 `/users` 弹窗内可直接编辑生效期（清空＝该端不限）。
+    v4.4 不加路径、不改 schema 数量（仍 13 路径 / 17 schema）：`GET /api/v1/users/org-candidates` 加可选 `userId`，
+    目录**按调用者数据范围过滤**（逐项 `CampusResolver.allowsOrg`），传 `userId` 时把该账号已绑但已不在活目录里的
+    **孤儿语境**并进来（`state` + `bound` + `orphan`，`path` 为 null）；`ScopeCandidate` 加 `state`/`bound`/`orphan`，
+    `RoleGrantDetail` 与 `OrgBinding` 加 `orgState`（ACTIVE / STOPPED / DELETED / MISSING，绑定里 org 0 为 GLOBAL）。
+    语义变化：`PUT /users/{id}/roles` 的 `roleIds` 空数组＝清空该语境，**已删除/已停用的语境允许清空**（必须确实有行），
+    但往这类语境**加角色**仍 400；`POST /users/{id}/roles/move` 的源语境**允许是孤儿**（组织行不存在或已删除即放行）。
+servers:
+  - url: http://127.0.0.1:38080
+security:
+  - bearerAuth: []
+tags:
+  - name: auth
+    description: 登录与续期（白名单接口，不需要 token；续期用当前有效 Bearer 换新）
+  - name: users
+    description: 账号组（core.user.manage）
+  - name: roles
+    description: 角色组（core.role.manage）
+  - name: permissions
+    description: 权限点目录（平台表、只读，core.role.manage）
+
+paths:
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      security: []
+      summary: 登录，签发 JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenantCode, username, password]
+              properties:
+                tenantCode: { type: string, example: DEMO }
+                username: { type: string, example: admin }
+                password: { type: string, example: 'Kangyang@123' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginResult'
+        '401':
+          description: 租户不存在 / 账号不存在 / 密码错（三者话术一致，防枚举）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+        '403':
+          description: 账号被禁用
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+        '429':
+          description: |
+            登录被临时锁定（42900，v5.5）：同一「租户编码 + 用户名」5 分钟内失败 5 次、
+            或同一来源 IP 5 分钟内失败 40 次，锁 5 分钟。
+            判锁在校验密码之前，所以锁定期间用正确密码同样 429；登录成功即清零。
+            话术统一「登录尝试次数过多，已临时锁定，请 N 秒后再试」，**不透露还剩几次**（不给爆破者进度条）。
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 300 }
+              description: 还有多少秒可再试，与 body 的 `data.retryAfterSeconds` 同值
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginLocked'
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [auth]
+      summary: 续期（v3.4，用当前有效 Bearer 换新 token）
+      description: |
+        读取 `Authorization: Bearer <token>`，验签 → 通道必须是租户 → 版本戳（`tv`/`uv`）仍与库内一致 → 重查权限点后重签。
+        被吊销（平台停用租户/清扫转 EXPIRED/账号禁用删除/手动 revoke）的 token 来续期 **401**，返回体与登录同结构（`data.token`）。
+        租户 token 打平台续期 `/api/v1/platform/auth/refresh` 会被通道互斥挡 403。
+        前端约定：业务接口 401 时先自动续一次再重放原请求，续期也失败才清 token 跳登录（见 `frontend-web/src/api/http.ts`）。
+      responses:
+        '200':
+          description: 成功（结构与 `POST /api/v1/auth/login` 的 data 一致）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginResult'
+        '401':
+          description: 未带 token / 已过期 / 已被吊销 / 租户或账号不可用（40100）
+        '403':
+          description: 平台 token 打租户续期（通道互斥）
+
+  /api/v1/users:
+    get:
+      tags: [users]
+      summary: 账号分页列表（当前租户）
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1 } }
+        - { name: size, in: query, schema: { type: integer, default: 20, minimum: 1, maximum: 200 } }
+        - { name: keyword, in: query, schema: { type: string }, description: 用户名或姓名模糊匹配 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/UserPage'
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [users]
+      summary: 建号（密码 BCrypt 存储，响应不含哈希）
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserCreate' }
+      responses:
+        '200':
+          description: 成功，返回新账号（含 id）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/IdempotentReplay' }
+
+  /api/v1/users/org-candidates:
+    get:
+      tags: [users]
+      summary: 账号「组织语境」候选目录（v4.0 / v4.4 按范围过滤）
+      description: |
+        返回**调用者数据范围内**可作角色语境的节点：先取 `RoleService.orgCandidates(tenantId)` 的全租户活目录
+        （`deleted_at is null`、`status=1`、`type in (ORG, CAMPUS)`，按 `path,id` 排序；这份 SQL 与
+        `GET /api/v1/roles/{id}/scope` 的 `candidates` 共用，角色页仍要全院节点），再逐个 `CampusResolver.allowsOrg` 过滤。
+        传 `userId` 时，把该账号已绑（`user_roles.org_id>0`）但不在过滤后目录里的语境**并进来**：带 `state` + `bound=true` + `orphan=true`
+        （`path` 为 null），供运营选中它清空或当作改绑的源；在目录里的项则把 `bound` 置 true。
+        `state`：ACTIVE = 活节点；STOPPED = 组织已停用；DELETED = 组织已逻辑删除；MISSING = 组织行已不存在（只有并进来的孤儿可能是它）。
+        过滤只是省心，**写入仍由 `PUT /users/{id}/roles` 的四道校验 + 403 兜底**。
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema: { type: integer }
+          description: 给了就把该账号已绑的孤儿语境并入目录（不带则只返回调用者范围内的活节点）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ScopeCandidate' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      tags: [users]
+      summary: 账号详情
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/User' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [users]
+      summary: 改资料 / 启停（只允许这些字段）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserUpdate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [users]
+      summary: 逻辑删除（deleted_at=now，active_username 生成列同时失效，同名可重建）
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/users/{id}/roles:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      tags: [users]
+      summary: 该账号已授角色（含 org_id 语境）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/RoleGrant' }
+    put:
+      tags: [users]
+      summary: 覆盖式授予角色（按 org_id 语境整体替换）
+      description: |
+        只替换 `orgId` 这一个语境下的授权，其他语境（含 org 0）保持不动；`roleIds` 为空数组＝清空该语境。
+        `orgId` 走四道校验（v4.0）：负数 → 400；组织不存在/已删除 → 400「组织不存在或已删除，不能作为角色语境」；
+        组织已停用（`status != 1`）→ 400「组织已停用，不能作为角色语境」；
+        类型不是 ORG/CAMPUS（如 FLOOR/ROOM）→ 400「角色语境只能绑机构（ORG）或院区（CAMPUS）节点，楼层/房间节点绑了也不会生效范围」。
+        组织不在调用者数据范围 → 403「该组织不在你的数据范围，不能给它绑定角色语境」（`campusResolver.allowsOrg`）。
+        `roleIds` 里混入不属于本租户的角色 → 400；重复/null 项按集合去重后落库。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roleIds]
+              properties:
+                roleIds:
+                  type: array
+                  items: { type: integer }
+                orgId:
+                  type: integer
+                  default: 0
+                  description: 角色生效的组织语境，0=租户全局；非 0 必须指向本租户未停用的 ORG/CAMPUS 节点，且在自己的数据范围内
+                effectiveFrom:
+                  type: string
+                  nullable: true
+                  description: |
+                    v4.2 生效期开始（含）。`yyyy-MM-dd HH:mm[:ss]` 或带 T 的 ISO；null/空＝立即可用。
+                    整批写入同一个区间；开始必须早于结束，否则 400。
+                  example: '2027-01-01 09:00'
+                effectiveTo:
+                  type: string
+                  nullable: true
+                  description: v4.2 生效期结束（不含）。null/空＝长期有效
+                  example: '2027-03-31 18:00'
+      responses:
+        '200':
+          description: |
+            成功，返回实际生效的 roleIds 与本次写入的生效期。
+            生效期两端（v4.3）统一回 `yyyy-MM-dd HH:mm:ss`（随后端同一次 `parsePeriod` + `fmtTime` 归一），
+            **不再原样回请求串**——传 ISO `2026-12-28T09:00:00` 也回 `2026-12-28 09:00:00`，与 `/role-grants` 明细同口径；
+            只有一端时另一端回 `null`（该端不限）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          userId: { type: integer }
+                          orgId: { type: integer }
+                          roleIds: { type: array, items: { type: integer } }
+                          effectiveFrom: { type: string, nullable: true }
+                          effectiveTo: { type: string, nullable: true }
+                          operatorId: { type: integer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/OutOfScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/users/role-grants/expiring:
+    get:
+      tags: [users]
+      summary: 授权到期台账（只读）：已过期 + N 天内到期
+      description: |
+        v5.1。授权会到期，但「等某人干不了活才发现」成本太高；本接口把「谁的哪条授权、什么时候到期、此刻什么状态」
+        一次列出来。权限点 `core.user.manage`，审计 `user.role.grant.expiring`。
+        **刻意不做定时写库「清扫」**：授权是否有效是**派生量**（`effective_from/effective_to` 与「现在」比），
+        过期即不授权、不给数据范围；再加一个定时改写状态的列，只会多一个「与时间赛跑」的冗余状态，
+        还要处理「改早了/改晚了」的不一致。所以这里只做「看得见」，动手仍走
+        `PATCH /users/{id}/role-grants/{grantId}`（单行改期）或 `PUT /users/{id}/roles`（整语境覆盖）。
+        `days` 夹到 0–365（默认由前端传 7）；窗口 = `effective_to <= now + days`（已过期的不看多久以前）。
+        排序：即将到期的在前（按到期日升序），已过期的在后（按到期日升序）；`limit 200`，满 200 时 `truncated=true`。
+        `state` 三档与 `RoleGrantDetail` 同一口径（`GrantPeriod.stateOf`，左闭右开）：
+        ACTIVE 生效中 / FUTURE 未到生效期 / EXPIRED 已过期。
+      parameters:
+        - name: days
+          in: query
+          required: false
+          description: 往前看多少天（0–365，越界自动夹取；缺省 = 7）
+          schema: { type: integer, default: 7, example: 7 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/GrantExpiringResult'
+        '401': { description: 无 token / token 失效 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/users/{id}/role-grants:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      tags: [users]
+      summary: 授权明细（来源 / 授予时间 / 生效期 / 当前状态）
+      description: |
+        v4.2。一行授权＝「谁在哪个语境担任什么角色」，本接口把它补成运营能判断「这条能不能动」的样子：
+        `grantSource`（MANUAL 手工授予 / PROVISION 平台开通租户时自动创建 / IMPORT 批量导入 / SYNC 同步下发）、
+        `grantedAt`（直接取 `user_roles.created_at`，不另造列）、
+        `effectiveFrom`/`effectiveTo`（生效期，两端都可空＝该端不限，区间左闭右开、`effectiveTo` 不含）、
+        `state`（ACTIVE 生效中 / FUTURE 未到生效期 / EXPIRED 已过期）。
+        **不在生效期的行不会从本接口剔除**——授权行仍在库里，只是不计入权限点、也不产生数据范围；
+        要彻底撤销仍走 `PUT /users/{id}/roles`（覆盖该语境）。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/RoleGrantDetail' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/users/{id}/role-grants/{grantId}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+      - name: grantId
+        in: path
+        required: true
+        schema: { type: integer }
+    patch:
+      tags: [users]
+      summary: 只改这一条授权的生效期
+      description: |
+        v5.0。v4.3 的整批写生效期（`PUT /users/{id}/roles` 带 `effectiveFrom/effectiveTo`）会替换**该语境全部授权行**的期，
+        想把「给这个账号单独延长一年」表达出来就要拆语境；本接口按 `user_roles.id` 定位单行，不动同一语境的其他行。
+        **三态语义**：字段缺省（含 `null`）＝这次不动这一端；空串＝把这一端清成 NULL（该端不限）；有值＝按值写。
+        （初版把缺省与空串都当「不限」，于是「只给开始、结束留空」会顺手清掉库里原有的结束；
+        而「开始 2027-01 + 现存结束 2026-12」又会被 400 拦掉——两种都是运营真实会做的事。）
+        区间校验用**合并后**的两端（左闭右开、开始必须早于结束），拿不出合法区间 → 400。
+        范围：语境是活着的组织时过 `CampusResolver.allowsOrg`（不在自己范围 → 403）；孤儿语境（组织已删/已停用）放行，
+        与 v4.4「清空/搬走对死语境开豁免」同口径（改期只能让一行更早失效，不构成扩权）。
+        `grantId` 不属于该账号时同样 404（不给出「这个人有哪些 grantId」的探测面）。不 bump token：重新登录后生效。
+        审计动作 `user.role.grant.period`（模块 `core`，资源类型 `user_role`）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GrantPeriodCmd' }
+      responses:
+        '200':
+          description: 成功（返回归一化后的单行快照，时间一律 yyyy-MM-dd HH:mm:ss）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RoleGrantPeriodResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/OutOfScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/users/{id}/roles/move:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    post:
+      tags: [users]
+      summary: 跨语境一键改绑（原子）
+      description: |
+        v4.1。一个事务里「清源语境 + 并入目标语境」，替代前端两次 PUT 的中间态（清完还没授时账号哪儿都不在）。
+        **校验不对称**：目标语境走与 `PUT /users/{id}/roles` 相同的四道校验（负数/不存在/已停用/非 ORG-CAMPUS → 400；
+        不在调用者范围 → 403）；源语境只要求「在库存在且未删除」（源语境可能已停用或是历史脏数据，清理它不该被拦），
+        但仍要过范围判定（源语境不在自己范围 → 403「源语境不在你的数据范围」），防跨范围窥探。
+        `fromOrgId == toOrgId` → 400「不需要改绑」；`fromOrgId`/`toOrgId` 为 0 → 400（org 0 是全院账号口径，
+        收回组织归属必须用 PUT 清空，不能借改绑做单向不可逆的降级）；源语境没有角色 → 400「源语境没有任何角色」。
+        **目标语境已有角色不覆盖，取并集**（返回 `toOrgRoleIds`）；`roleIds` 只搬其中几个时其余留在源语境（`remainingFromRoles`）。
+        不 bump token、也不需要重新登录：v5.2 起权限点按请求现算，改绑完成后这个账号的下一次请求就按新语境算（`PermService.touch` 已清缓存）。要「让这个会话立刻消失」请用 `POST /users/{id}/revoke-tokens`，那是另一件事。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromOrgId, toOrgId]
+              properties:
+                fromOrgId: { type: integer, description: 源语境（必须已绑且在自己数据范围内） }
+                toOrgId: { type: integer, description: 目标语境（ORG/CAMPUS 节点，走四道校验；不能是 0） }
+                roleIds:
+                  type: array
+                  items: { type: integer }
+                  description: 只搬这些角色；空数组/省略＝搬源语境全部角色
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/RoleMoveResult'
+                        properties:
+                          operatorId: { type: integer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/OutOfScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/users/{id}/revoke-tokens:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    post:
+      tags: [users]
+      summary: 强制该账号下线（bump token 版本）
+      description: |
+        v5.2。**与「改授权」明确分工**：改授权＝权限变了、人还登着（即时生效、不踢人）；
+        踢下线＝这个会话不该留着（离职、手机丢了、外包到期），只能动版本链 `users.token_version + 1`。
+        该账号此前签发的所有 token 在下一次请求就被拒（401「登录状态已失效（已被吊销），请重新登录」），
+        前端据此跳回登录页；它重新登录后按最新授权拿权限点（不会因为被踢而丢授权）。
+        权限点 `core.user.manage`；审计动作 `user.tokens.revoke`。**不做任何批量口径**——一次只踢一个账号。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RevokeTokensResult'
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/roles:
+    get:
+      tags: [roles]
+      summary: 角色列表（当前租户）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Role' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [roles]
+      summary: 建角色（可同时指定权限点）
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/IdempotentReplay' }
+
+  /api/v1/roles/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RoleId'
+    get:
+      tags: [roles]
+      summary: 角色详情
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Role' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [roles]
+      summary: 改名称 / 数据范围 / 启停
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleUpdate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [roles]
+      summary: 删角色（逻辑删行 + 清 role_permissions 与 user_roles 关系）
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/roles/{id}/permissions:
+    parameters:
+      - $ref: '#/components/parameters/RoleId'
+    get:
+      tags: [roles]
+      summary: 该角色已分配的权限点
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Permission' }
+    put:
+      tags: [roles]
+      summary: 覆盖式设置权限点（撤销必须显式不传，不做隐式合并）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [permissionIds]
+              properties:
+                permissionIds:
+                  type: array
+                  items: { type: integer }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          roleId: { type: integer }
+                          permissionIds: { type: array, items: { type: integer } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/roles/{id}/scope:
+    parameters:
+      - $ref: '#/components/parameters/RoleId'
+    get:
+      tags: [roles]
+      summary: 读角色数据范围（类型 + CUSTOM 明细 + 候选组织目录，v3.7）
+      description: |
+        `orgIds` 是 `data_scope_details` 里的组织 id（只对 CUSTOM 有意义，其它类型恒为空）；
+        `candidates` 是当前租户可选用作范围的组织目录，只含 `ORG` / `CAMPUS` 节点（按 `path` 排序），
+        一次给齐，前端配范围不必再调组织接口。审计 `role.scope.get`。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RoleScope' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [roles]
+      summary: 覆盖式写角色数据范围（类型 + 明细，v3.7）
+      description: |
+        先删该角色在 `data_scope_details` 的全部行再按 `orgIds` 逐条插入，最后改 `roles.data_scope_type`。
+        校验：`CUSTOM` 必须至少一个组织（否则 400「CUSTOM 至少要选一个组织；漏配明细等于这个角色什么都看不到」）；
+        非 `CUSTOM` 不允许带明细（400「只有 CUSTOM 才需要组织明细」）；
+        组织不存在 / 已停用 / 跨租户 → 400；落到非 `ORG`/`CAMPUS` 节点 → 400。
+        改动对已登录会话即时生效（范围每请求重算，不缓存），不需要重新登录。审计 `role.scope.set`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScopeCmd' }
+      responses:
+        '200':
+          description: 成功，返回落库后的范围（结构同 GET）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RoleScope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/permissions:
+    get:
+      tags: [permissions]
+      summary: 权限点目录（平台表，给角色授权面板选点）
+      parameters:
+        - { name: module, in: query, schema: { type: string }, description: 按模块过滤，如 core }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Permission' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: X-Idempotency-Key
+      in: header
+      required: false
+      description: 带上则做幂等占位，同 key 重放返回 409；不带则不做幂等
+      schema: { type: string }
+    UserId:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer }
+    RoleId:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer }
+
+  responses:
+    Ok:
+      description: 成功（data 为空）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    BadRequest:
+      description: 参数不合法（code 40001）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    Forbidden:
+      description: 无权访问（code 40300，缺权限点或跨租户）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    NotFound:
+      description: 资源不存在（code 40400，含跨租户不可见）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    OutOfScope:
+      description: 组织不在调用者的数据范围（code 40300），v4.0 绑语境越界时返回
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    IdempotentReplay:
+      description: 重复提交（code 40901）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  schemas:
+    ApiEnvelope:
+      type: object
+      properties:
+        code: { type: integer, description: '0=ok；40001/40300/40400/40901/40100/50000 见方案 §5' }
+        message: { type: string }
+        data: {}
+    LoginLocked:
+      type: object
+      description: 429 时 body 里的 data（v5.5 登录限流）
+      properties:
+        retryAfterSeconds: { type: integer, example: 300 }
+    LoginResult:
+      type: object
+      properties:
+        token: { type: string }
+        expiresInSeconds: { type: integer, example: 7200 }
+        tenantId: { type: integer }
+        userId: { type: integer }
+        realName: { type: string }
+        perms:
+          type: array
+          items: { type: string }
+          description: 登录时算好的权限点，请求内不重复查库
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        tenantId: { type: integer }
+        username: { type: string }
+        realName: { type: string }
+        phone: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        userType: { type: string, enum: [STAFF, FAMILY, REGULATOR, PLATFORM] }
+        status: { type: integer, enum: [0, 1] }
+        teamName:
+          type: string
+          nullable: true
+          maxLength: 32
+          description: v5.32 班组名（交接班 groupBy=team 的数据源）；null = 未编班组
+        createdBy: { type: integer, nullable: true }
+        createdAt: { type: string, format: date-time }
+        orgBindings:
+          type: array
+          description: v4.0 该账号「在哪些组织语境里担任角色」的摘要（不含具体角色，角色看 GET /users/{id}/roles）；列表与详情都填，从未授角色＝空数组
+          items: { $ref: '#/components/schemas/OrgBinding' }
+    OrgBinding:
+      type: object
+      description: 账号的一个组织语境（一条 user_roles 里去重后的 org_id）
+      properties:
+        orgId: { type: integer, example: 1, description: 0＝租户全局语境 }
+        orgName: { type: string, nullable: true, example: 示范养老机构, description: orgId=0 时为 null }
+        orgState:
+          type: string
+          enum: [ACTIVE, STOPPED, DELETED, MISSING, GLOBAL]
+          description: v4.4 语境状态（看 organizations.status / deleted_at）；orgId=0 时为 GLOBAL。
+            已删/已停用的语境仍会返回（名字保留），运营据此知道该语境为什么读不到数据，也才知道该清掉它。
+    UserPage:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/User' }
+    UserCreate:
+      type: object
+      required: [username, password, realName]
+      properties:
+        username:
+          type: string
+          pattern: '^[a-zA-Z0-9_.-]{3,64}$'
+        password: { type: string, minLength: 8, maxLength: 64 }
+        realName: { type: string, minLength: 1, maxLength: 64 }
+        phone: { type: string }
+        email: { type: string }
+        userType: { type: string, enum: [STAFF, FAMILY, REGULATOR, PLATFORM], default: STAFF }
+        status: { type: integer, enum: [0, 1], default: 1 }
+        roleIds:
+          type: array
+          items: { type: integer }
+        teamName:
+          type: string
+          maxLength: 32
+          description: v5.32 选填；空串/纯空白视同「未编班组」（落 null）
+    UserUpdate:
+      type: object
+      description: 只允许改这些字段；username 不可改（改名请重建账号）
+      properties:
+        realName: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        status: { type: integer, enum: [0, 1] }
+        teamName:
+          type: string
+          maxLength: 32
+          description: v5.32 不传 = 不改；空串/纯空白 = 清空（落 null）；trim 后按 code point 计 >32 → 400
+    Role:
+      type: object
+      properties:
+        id: { type: integer }
+        tenantId: { type: integer }
+        code: { type: string, pattern: '^[A-Z][A-Z0-9_]{1,63}$' }
+        name: { type: string }
+        dataScopeType: { type: string, enum: [ALL, UPWARD, ORG, CUSTOM, SELF] }
+        isDefault: { type: integer }
+        status: { type: integer, enum: [0, 1] }
+    RoleCreate:
+      type: object
+      required: [code, name]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        dataScopeType: { type: string, enum: [ALL, UPWARD, ORG, CUSTOM, SELF], default: SELF }
+        permissionIds: { type: array, items: { type: integer } }
+    RoleUpdate:
+      type: object
+      properties:
+        name: { type: string }
+        dataScopeType: { type: string, enum: [ALL, UPWARD, ORG, CUSTOM, SELF] }
+        status: { type: integer, enum: [0, 1] }
+    RoleGrant:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        org_id: { type: integer, description: 角色生效的组织语境 }
+    Permission:
+      type: object
+      properties:
+        id: { type: integer }
+        moduleCode: { type: string }
+        code: { type: string, example: core.user.manage }
+        name: { type: string }
+        type: { type: string, enum: [MENU, BUTTON, API, DATA, FIELD] }
+        resource: { type: string, nullable: true }
+        status: { type: integer }
+    ScopeCandidate:
+      type: object
+      description: 可作为数据范围的组织节点（只 ORG / CAMPUS）。v4.4 起目录按调用者范围过滤，并可并入该账号的孤儿语境
+      properties:
+        id: { type: integer, example: 4 }
+        name: { type: string, example: 示范养老机构-二院区 }
+        type: { type: string, enum: [ORG, CAMPUS] }
+        path:
+          type: string
+          nullable: true
+          example: '/1/4/'
+          description: organizations.path，用来体现层级；孤儿语境（orphan=true）为 null
+        state:
+          type: string
+          enum: [ACTIVE, STOPPED, DELETED, MISSING]
+          description: v4.4 语境状态；活节点为 ACTIVE
+        bound: { type: boolean, description: v4.4 该账号在此语境已有授权（传了 userId 才有意义） }
+        orphan:
+          type: boolean
+          description: v4.4 已绑但已不在活目录里的孤儿语境（组织已删/停用/不在调用者范围）；只能清空或当改绑的源，不能作为目标
+    RoleMoveResult:
+      type: object
+      description: v4.1 改绑结果；toOrgRoleIds 是改绑后目标语境的完整角色集（含原有保留的），remainingFromRoles 是仍留在源语境的角色数
+      properties:
+        userId: { type: integer }
+        fromOrgId: { type: integer }
+        toOrgId: { type: integer }
+        movedRoleIds: { type: array, items: { type: integer } }
+        toOrgRoleIds: { type: array, items: { type: integer } }
+        remainingFromRoles: { type: integer }
+    RoleGrantDetail:
+      type: object
+      description: |
+        v4.2 授权明细。`state` 由生效期与当前时间算出（左闭右开）：
+        ACTIVE 生效中 / FUTURE 未到生效期 / EXPIRED 已过期。不在生效期的行仍会返回（行还在库里），
+        但它此刻既不计入权限点，也不产生数据范围。
+      properties:
+        grantId: { type: integer, description: 'v5.0 取自 user_roles.id；单条改期用这个 id 定位行' }
+        roleId: { type: integer }
+        roleCode: { type: string, example: CARE_STAFF }
+        roleName: { type: string, example: 护理员 }
+        scopeType: { type: string, enum: [ALL, UPWARD, ORG, CUSTOM, SELF] }
+        orgId: { type: integer, example: 1, description: 0=租户全局语境 }
+        orgName: { type: string, nullable: true, example: 示范养老机构 }
+        grantSource:
+          type: string
+          description: MANUAL 手工授予 / PROVISION 平台开通租户时自动创建 / IMPORT 批量导入 / SYNC 同步下发
+          example: MANUAL
+        grantedAt: { type: string, nullable: true, example: '2026-12-27 01:30:09', description: 取自 user_roles.created_at }
+        effectiveFrom: { type: string, nullable: true, description: 生效开始（含）；null＝立即可用 }
+        effectiveTo: { type: string, nullable: true, description: 生效结束（不含）；null＝长期有效 }
+        state: { type: string, enum: [ACTIVE, FUTURE, EXPIRED] }
+        orgState:
+          type: string
+          enum: [ACTIVE, STOPPED, DELETED, MISSING]
+          description: v4.4 语境状态（看 organizations.status / deleted_at）。与 `state` 正交——行可能「生效中」但语境已被删除
+    GrantPeriodCmd:
+      type: object
+      description: |
+        v5.0 单条改期的请求体。**三态**：字段缺省/null＝不动该端；空串＝清空该端（该端不限）；有值＝按值写。
+        接受 `yyyy-MM-dd HH:mm[:ss]` 与带 `T` 的 ISO（`2026-12-28T09:00`），也接受带毫秒；其他格式 400。
+      properties:
+        effectiveFrom: { type: string, nullable: true, description: 生效开始（含）；空串＝清空；缺省＝不动 }
+        effectiveTo: { type: string, nullable: true, description: 生效结束（不含）；空串＝清空；缺省＝不动 }
+    RoleGrantPeriodResult:
+      type: object
+      description: v5.0 单条改期后的单行快照（与 `RoleGrantDetail` 同源，另带 `grantId`/`operatorId`；时间是归一后的字符串）
+      properties:
+        grantId: { type: integer, description: 就是 user_roles.id }
+        userId: { type: integer }
+        roleId: { type: integer }
+        roleCode: { type: string, example: CARE_STAFF }
+        roleName: { type: string, example: 护理员 }
+        orgId: { type: integer, description: 0=租户全局语境 }
+        effectiveFrom: { type: string, nullable: true, example: '2027-01-01 09:00:00' }
+        effectiveTo: { type: string, nullable: true, example: '2027-12-31 23:59:59' }
+        state: { type: string, enum: [ACTIVE, FUTURE, EXPIRED] }
+        operatorId: { type: integer }
+    GrantExpiringItem:
+      type: object
+      description: 台账里的一条授权行
+      properties:
+        grantId: { type: integer, format: int64, description: user_roles.id }
+        userId: { type: integer, format: int64 }
+        username: { type: string }
+        realName: { type: string, nullable: true }
+        roleId: { type: integer, format: int64 }
+        roleCode: { type: string, example: FLOAT_NURSE }
+        roleName: { type: string, example: 机动护理员（跨院区） }
+        orgId: { type: integer, format: int64, description: 0 = 全租户 }
+        orgName: { type: string, nullable: true }
+        orgState: { type: string, description: 语境状态（NORMAL / STOPPED / DELETED / MISSING，与授权明细同一口径） }
+        grantSource: { type: string, description: MANUAL / PROVISION / IMPORT / SYNC }
+        effectiveFrom: { type: string, nullable: true }
+        effectiveTo: { type: string, description: 一定非空（本接口只列有结束时间的行） }
+        state: { type: string, enum: [ACTIVE, FUTURE, EXPIRED] }
+        daysLeft: { type: integer, description: 距到期天数；负数＝已经过了几天；0＝今天到期 }
+
+    GrantExpiringResult:
+      type: object
+      properties:
+        now: { type: string, description: 台账时刻（yyyy-MM-dd HH:mm:ss） }
+        days: { type: integer, description: 实际生效的提前量（夹取后的值） }
+        windowEnd: { type: string, description: 窗口右界（now + days） }
+        expiredCount: { type: integer, description: 已过期 }
+        expiringCount: { type: integer, description: 生效中且 N 天内到期 }
+        futureCount: { type: integer, description: 未到生效期但结束日已落在窗口内 }
+        total: { type: integer, description: 三者之和 = 返回行数 }
+        truncated: { type: boolean, description: true = 只列了前 200 条 }
+        grants:
+          type: array
+          items: { $ref: '#/components/schemas/GrantExpiringItem' }
+        note: { type: string, description: 中文说明（只读、不替你清） }
+
+    RevokeTokensResult:
+      type: object
+      properties:
+        userId: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        tokenVersion: { type: integer, description: bump 后的版本号（此前的 token 全部失效） }
+        operatorId: { type: integer, format: int64 }
+        note:
+          type: string
+          description: 中文说明（下一次请求 401、跳回登录页、授权不动、要少给权限请改授权）
+
+    RoleScope:
+      type: object
+      description: v3.7 角色数据范围（CUSTOM 的范围＝orgIds 本身，不并入账号绑定组织；orgIds 为空＝空范围，只剩租户公共池）
+      properties:
+        roleId: { type: integer }
+        dataScopeType: { type: string, enum: [ALL, UPWARD, ORG, CUSTOM, SELF] }
+        orgIds:
+          type: array
+          items: { type: integer }
+          description: CUSTOM 明细组织 id；非 CUSTOM 恒为空
+        candidates:
+          type: array
+          items: { $ref: '#/components/schemas/ScopeCandidate' }
+    ScopeCmd:
+      type: object
+      description: 覆盖式提交（整组替换，不做增量合并）
+      required: [dataScopeType]
+      properties:
+        dataScopeType: { type: string, enum: [ALL, UPWARD, ORG, CUSTOM, SELF] }
+        orgIds:
+          type: array
+          items: { type: integer }
+          description: 仅 CUSTOM 可带且必须非空；其它类型带非空数组 → 400

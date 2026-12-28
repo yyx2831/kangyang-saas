@@ -1,0 +1,1070 @@
+openapi: 3.1.0
+info:
+  title: 养老康养 SaaS · L1b（照护计划 / 照护任务 / 护理记录 / 附件元数据）
+  version: 0.1.0
+  description: |
+    V3 四张表的接口契约，与 `docs/养老康养SaaS全栈技术方案.md` §4.7 一一对应。
+    权限点统一 `data.care.manage`；租户由 JWT 的 tid 决定，路径里不出现 tenantId。
+    闭环口径：计划挂在档案上 → 任务按班次派发 → 完成任务在同一事务里生成护理记录并回填 recordId。
+    三条硬规则在此重申（都有脚本与自检兜底）：
+    - `care_plans.plan_no`、`care_tasks.idempotency_key` 是永久唯一白名单列，裸键、删后不许重建同号；
+    - `care_records` 是禁删表（表里没有 deleted_at），所以本组刻意没有 PATCH / DELETE，调了返回 405；
+    - 护理记录只增不改，纠错一律新增一条更正记录。
+    ｜校验口径与 `scripts/l1b-smoke.ps1`（42 条）一致。
+servers:
+  - url: http://127.0.0.1:38080
+security:
+  - bearerAuth: []
+tags:
+  - name: care-plans
+    description: 照护计划（data.care.manage）
+  - name: care-tasks
+    description: 照护任务与完成/跳过（data.care.manage）
+  - name: care-records
+    description: 护理记录，只增不改（data.care.manage）
+  - name: attachments
+    description: 附件元数据（data.care.manage）
+
+paths:
+  /api/v1/care-plans:
+    get:
+      tags: [care-plans]
+      summary: 计划列表（分页 + 老人 + 状态）
+      parameters:
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [ACTIVE, SUPERSEDED, CLOSED] }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfCarePlan' }
+    post:
+      tags: [care-plans]
+      summary: 新建计划（planNo 不传则服务端生成 CP-yyyyMMddHHmmss）
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CarePlanCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CarePlan' }
+        '400':
+          description: elderId / effectiveFrom 缺失、items 不是 JSON 数组、effectiveTo 早于 effectiveFrom、planNo 已被占用（编号永久不可复用）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  /api/v1/care-plans/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    get:
+      tags: [care-plans]
+      summary: 计划详情
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CarePlan' }
+        '404':
+          description: 不存在或已删除
+    patch:
+      tags: [care-plans]
+      summary: 改计划（只支持 careLevel / items / effectiveFrom / effectiveTo / status，一个都不传则 400）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CarePlanUpdate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CarePlan' }
+        '400':
+          description: 无可更新字段 / 枚举非法 / 生效区间倒挂
+    delete:
+      tags: [care-plans]
+      summary: 逻辑删除（deleted_at 落库，但 plan_no 仍占号）
+      responses:
+        '200':
+          description: 成功（空 data）
+
+  /api/v1/care-tasks:
+    get:
+      tags: [care-tasks]
+      summary: 任务列表（分页 + 班次日期 + 老人 + 执行人 + 状态；overdue=true 只看逾期未做）
+      parameters:
+        - name: shiftDate
+          in: query
+          schema: { type: string, format: date }
+          description: ISO 日期，如 2026-12-26
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: executorId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, DONE, SKIPPED] }
+        - name: overdue
+          in: query
+          schema: { type: boolean }
+          description: 只看逾期未做（班次日期早于今天、状态仍是 PENDING）；与 shiftDate / status 互斥，同时给出 → 400
+        - name: beforeDate
+          in: query
+          required: false
+          description: 逾期截止日（`YYYY-MM-DD`）。只在 `overdue=true` 时可用：清单口径变成「班次日期早于该日且待执行」；不传 = 今天。晚于今天 400、格式非法 400、非逾期带上 400。只影响本清单集合，工作台与移动端摘要格仍按「早于今天」统计。
+          schema:
+            type: string
+            example: 2026-12-24
+        - name: overdueSort
+          in: query
+          schema: { type: string, enum: [oldest, newest], default: oldest }
+          description: 逾期清单排序（oldest=原班次日期升序，最久在前；newest=降序）。只在 overdue=true 时可用，非逾期带上 → 400；非法值 → 400
+        - name: orgId
+          in: query
+          required: false
+          description: 院区筛选（v5.23）。0 = 未指定院区的公共池；正整数 = 该组织名下的任务，且必须在本账号数据范围内（不在 → 403，不给空表）；负数 → 400。不传 = 不过滤。该筛选叠加在数据范围之上：执行侧「我名下 + 本院区抢单池」先收窄，再按院区筛。
+          schema:
+            type: integer
+            format: int64
+            example: 4
+        - name: mine
+          in: query
+          required: false
+          description: 只看我名下（v5.26）。true = 只留 `executor_id = 当前登录账号`，叠加在数据范围 / 逾期 / 院区之上——执行侧那半个「抢单池」因此被摘掉。管理侧同样可用。与 `executorId` 同时给 → 400。不传 = 老行为（执行侧仍是「我名下 + 抢单池」）。
+          schema:
+            type: boolean
+            example: true
+        - name: teamName
+          in: query
+          required: false
+          description: 班组筛选（v5.33）。按执行人所在班组收窄，叠加在数据范围 / 逾期 / 院区 / mine 之上（同轴 AND）。null / 空串 / 纯空白 = 不筛（不 400）；本租户目录里没有该班组名 → 400「本租户没有叫「X」的执行侧班组…」，**不回空清单**；超过 32 个 code point → 400。合法值来源见 `GET /api/v1/care-tasks/teams`。
+          schema:
+            type: string
+            example: 早班组
+        - name: assignee
+          in: query
+          required: false
+          description: 派单维度筛选（v5.43）。只认两个值：`none` = 执行人为空（还没派人，即抢单池里没人接的）；`teamless` = 有执行人但那个人不在本租户任何「执行侧班组」里（目录为空时退化为「只要有执行人」）。与交接班 `groupBy=team` 两行兜底桶（`bucket=none` / `bucket=teamless`）同一口径，数得一样。与 `mine` 同时给 → 400；与 `teamName` 同时给 → 400；其它取值 → 400。空 = 不筛。
+          schema:
+            type: string
+            enum: [none, teamless]
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfCareTask' }
+        '400':
+          description: overdue=true 同时传了 shiftDate 或非空 status（互斥参数）
+    post:
+      tags: [care-tasks]
+      summary: 派发任务（idempotencyKey 不传则服务端按「计划+老人+日期+时段+内容」派生 T- 前缀键）
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTask' }
+        '400':
+          description: elderId / shiftDate / content 缺失、时段非法、幂等键重复（任务已存在）
+        '404':
+          description: planId 指向的计划不存在
+
+  /api/v1/care-tasks/export:
+    get:
+      tags: [care-tasks]
+      summary: 任务 / 逾期清单导出 CSV（v5.22）
+      description: |
+        筛选与 `GET /api/v1/care-tasks` 完全同一份（同一套校验、同一个 where），分页换成「上限 2000 行」，
+        截断写进尾注（不做静默截断）。权限与列表同档（manage / execute 任一）；导出写审计 `care.task.export`。
+        正文带 UTF-8 BOM；响应头 `X-Export-Files: 1`、`X-Report-Rows: <数据行数>`。
+        列：`ID,老人,班次日期,时段,院区,执行人,任务内容,状态,来源计划,逾期天数`。
+      parameters:
+        - name: shiftDate
+          in: query
+          schema: { type: string, format: date }
+          description: 班次日期；与 overdue=true 互斥
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: executorId
+          in: query
+          schema: { type: integer, format: int64 }
+          description: 仅管理侧生效；执行侧忽略
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, DONE, SKIPPED] }
+        - name: overdue
+          in: query
+          schema: { type: boolean }
+          description: 只导逾期未做（班次日期早于 beforeDate 且待执行）；与 shiftDate / status 互斥
+        - name: overdueSort
+          in: query
+          schema: { type: string, enum: [oldest, newest], default: oldest }
+          description: 只在 overdue=true 时可用；非逾期带上 → 400，非法值 → 400
+        - name: beforeDate
+          in: query
+          required: false
+          description: 逾期截止日（`YYYY-MM-DD`），不传 = 今天；晚于今天 400、格式非法 400、非逾期带上 400
+          schema:
+            type: string
+            example: 2026-12-26
+        - name: orgId
+          in: query
+          required: false
+          description: 院区筛选，与列表同口径（0 = 公共池，正整数 = 组织且须在数据范围内，负数 400）
+          schema:
+            type: integer
+            format: int64
+            example: 1
+        - name: mine
+          in: query
+          required: false
+          description: 只看我名下，与列表同口径（v5.26）；与 executorId 同时给 → 400。CSV 末尾的「筛选」注释行会写 `执行人=只看我名下`
+          schema:
+            type: boolean
+        - name: teamName
+          in: query
+          required: false
+          description: 班组筛选，与列表同口径（v5.33：空 = 不筛、目录外 400、超 32 字 400）；CSV 尾注的「筛选」行会写 `班组=…`
+          schema:
+            type: string
+        - name: assignee
+          in: query
+          required: false
+          description: 派单维度筛选，与列表同口径（v5.43：只认 none / teamless；与 mine、teamName 互斥，其它取值 400）；CSV 尾注的「筛选」行会写 `派单=未派单` 或 `派单=执行人未编班组`
+          schema:
+            type: string
+            enum: [none, teamless]
+      responses:
+        '200':
+          description: CSV 正文（含 BOM）
+          headers:
+            Content-Disposition:
+              schema: { type: string, example: 'attachment; filename="care-tasks-overdue-2026-12-26.csv"' }
+            X-Export-Files:
+              schema: { type: string, example: '1' }
+            X-Report-Rows:
+              schema: { type: string, example: '2' }
+          content:
+            text/csv:
+              schema: { type: string }
+        '400':
+          description: 参数校验失败（与列表同一套 400 文案）
+        '403':
+          description: 无 data.care.manage / data.care.execute
+  /api/v1/care-tasks/overdue-summary:
+    get:
+      tags: [care-tasks]
+      summary: 逾期按院区分布（逾期清单上方「各院区逾期」一行；口径与清单同源，含公共池与 0 条院区）
+      parameters:
+        - name: beforeDate
+          in: query
+          required: false
+          description: 逾期截止日（`YYYY-MM-DD`），不传 = 今天；晚于今天 400、格式非法 400（与逾期清单同一套文案）
+          schema:
+            type: string
+            example: 2026-12-27
+      responses:
+        '200':
+          description: 成功（条数降序、同数按 id 升序，「公共池（未指定院区）」固定排最后）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: integer, format: int64, example: 1 }
+                            name: { type: string, example: 示范养老机构 }
+                            count: { type: integer, format: int64, example: 2 }
+        '403':
+          description: 无 data.care.manage / data.care.execute
+  /api/v1/care-tasks/handover:
+    get:
+      tags: [care-tasks]
+      summary: 交接班小结（按时段聚合某一天的任务；只读，不改任何任务状态）
+      parameters:
+        - name: shiftDate
+          in: query
+          required: false
+          description: 班次日期（`YYYY-MM-DD`），不传 = 今天；格式非法 → 400
+          schema:
+            type: string
+            example: 2026-12-27
+        - name: mine
+          in: query
+          required: false
+          description: 只看我名下（与任务清单同一个 `mine`；v5.27）
+          schema:
+            type: boolean
+        - name: groupBy
+          in: query
+          required: false
+          description: 摊开维度（v5.28 / v5.30）。slot=按班次时段（默认）、org=按院区（范围内院区一个不少，公共池 id=0 固定最后）、team=按班组（班组取自 users.team_name，末尾固定补两行「未派单（人还没派）」「执行人未编班组」）；其他值 → 400
+          schema:
+            type: string
+            enum: [slot, org, team]
+            default: slot
+      responses:
+        '200':
+          description: 成功（groupBy=slot 时按 早 / 中 / 晚 / 夜间 固定顺序，存在「没填时段」的任务时末尾补一行 slot=null；groupBy=org 时每院区一行，公共池最后；groupBy=team 时每班组一行 + 末尾两行兜底桶，行合计 = 清单 total）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CareTaskHandover'
+        '403':
+          description: 无 data.care.manage / data.care.execute
+  /api/v1/care-tasks/orgs:
+    get:
+      tags: [care-tasks]
+      summary: 院区下拉目录（只给数据范围内的组织 + 「公共池（未指定院区）」id=0）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: integer, format: int64, example: 4 }
+                            name: { type: string, example: 示范养老机构-二院区 }
+                            campus: { type: boolean, example: true }
+        '403':
+          description: 无 data.care.manage / data.care.execute
+  /api/v1/care-tasks/teams:
+    get:
+      tags: [care-tasks]
+      summary: 执行侧班组目录（只给名字，不给人数；v5.33）
+      description: |
+        `teamUsers()` 的 keySet——与交接班 `groupBy=team` 的行同源同序，**不含** `未派单`、`执行人未编班组` 两桶
+        （它们不是班组，进下拉会筛出空表还说不清原因）。只回名字：人数每天变，统计仍归交接班块。
+        给前端「班组（默认全部）」下拉用，也供 `teamName` 的合法值校验参照。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { type: string, example: 早班组 }
+        '403':
+          description: 无 data.care.manage / data.care.execute
+  /api/v1/care-tasks/executors:
+    get:
+      tags: [care-tasks]
+      summary: 派单可执行人员目录（管理侧；v5.48 起带 teamName）
+      description: |
+        持有 `data.care.execute`、启用、授权此刻在生效期、且在你的数据范围内的账号，一人一条
+        （多院区授权取数据范围内第一个院区 id，`orgId` 无绑定为 null）。执行侧护理员查这个端点同样是 403。
+        v5.48 加 `teamName`（`users.team_name`，没编班组为 null）：只给前端分组与选项文案用，**不参与派单校验**
+        ——把人派到别的班组不是这个接口管的事。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/CareTaskExecutor'
+        '403':
+          description: 无 data.care.manage
+  /api/v1/care-tasks/bulk-assign:
+    post:
+      tags: [care-tasks]
+      summary: 批量派单（整批全或无：先全量校验、再一次性写 executorId；任务原本无院区时随执行人落院区）
+      description: 刻意不做幂等——重复派等于「把人派两次」，必须 400 点名而不是静默覆盖。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskBulkAssign' }
+      responses:
+        '200':
+          description: 成功，整批已派；data.requested 为去重后的入参条数，orgMoved 为原本无院区、已随执行人落院区的条数
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTaskBulkAssignResult' }
+        '400':
+          description: ids 空 / 超 200 / 含 null 或 ≤0 / 缺 executorId / 执行人不在派单目录 / 任务不存在 / 任务非 PENDING / 任务已有执行人 / 跨院区——整批未派，文案点名卡住的那一项
+        '401':
+          description: 未登录
+        '403':
+          description: 无 data.care.manage / 任务属于其他院区（不在你的数据范围）
+  /api/v1/care-tasks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    get:
+      tags: [care-tasks]
+      summary: 任务详情
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTask' }
+        '404':
+          description: 不存在或已删除
+    delete:
+      tags: [care-tasks]
+      summary: 逻辑删除（任务可删；护理记录不可删）
+      responses:
+        '200':
+          description: 成功（空 data）
+
+  /api/v1/care-tasks/{id}/done:
+    post:
+      tags: [care-tasks]
+      summary: 完成任务（同事务生成护理记录并回填 recordId / doneAt / status=DONE）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskDone' }
+      responses:
+        '200':
+          description: 成功，data.status=DONE、data.recordId 指向新建记录
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTask' }
+        '400':
+          description: 任务不在 PENDING，如「只有待执行任务可以完成，当前状态：DONE」
+
+  /api/v1/care-tasks/{id}/skip:
+    post:
+      tags: [care-tasks]
+      summary: 跳过任务（只改状态，不生成记录）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功，data.status=SKIPPED
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTask' }
+        '400':
+          description: 任务不在 PENDING
+
+  /api/v1/care-records:
+    get:
+      tags: [care-records]
+      summary: 记录列表（分页 + 老人 + 班次日期 + 来源任务）
+      parameters:
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: shiftDate
+          in: query
+          schema: { type: string, format: date }
+        - name: taskId
+          in: query
+          schema: { type: integer, format: int64 }
+          description: 按来源任务查，任务完成生成的记录就是靠它关联
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfCareRecord' }
+    post:
+      tags: [care-records]
+      summary: 登记记录（独立登记或补录；recordNo 由服务端按 CR+日期+当日序号 生成）
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareRecordCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareRecord' }
+        '400':
+          description: elderId / content 缺失、category 或 source 枚举非法、attachments 不是 JSON 数组
+    patch:
+      tags: [care-records]
+      summary: 不支持（禁删表只增不改）
+      responses:
+        '405':
+          description: 方法不允许，code 40501
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+    delete:
+      tags: [care-records]
+      summary: 不支持（禁删表只增不改）
+      responses:
+        '405':
+          description: 方法不允许，code 40501
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiEnvelope' }
+
+  /api/v1/care-records/{id}:
+    get:
+      tags: [care-records]
+      summary: 记录详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareRecord' }
+        '404':
+          description: 不存在
+
+  /api/v1/attachments:
+    get:
+      tags: [attachments]
+      summary: 附件元数据列表（按 bizType + bizId 过滤）
+      parameters:
+        - name: bizType
+          in: query
+          schema: { type: string, example: care_record }
+        - name: bizId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfAttachment' }
+    post:
+      tags: [attachments]
+      summary: 登记附件元数据（PoC 只存元信息，文件本体等对象存储接入）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AttachmentCreate' }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Attachment' }
+        '400':
+          description: bizType / bizId / fileName / filePath 缺失
+
+  /api/v1/attachments/{id}:
+    delete:
+      tags: [attachments]
+      summary: 解除附件登记（逻辑删除）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功（空 data）
+        '404':
+          description: 不存在或已解除
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: X-Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, format: uuid }
+      description: 同键重放返回 409（IDEMPOTENT_REPLAY）
+
+  schemas:
+    ApiEnvelope:
+      type: object
+      properties:
+        code: { type: integer, example: 0 }
+        message: { type: string, example: ok }
+        data: {}
+      description: code 0 = 成功；40001 参数非法、40100 未认证、40300 无权限、40400 不存在、40501 方法不允许、40901 幂等重放、50001 业务错误
+
+    CarePlan:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        planNo:
+          type: string
+          example: CP-20261226180458
+          description: 永久唯一白名单列，删后不可重建同号
+        careLevel:
+          type: string
+          nullable: true
+          enum: [自理, 半失能, 失能, 特级]
+        items:
+          type: string
+          nullable: true
+          description: JSON 数组文本，元素 { name, frequency }
+        effectiveFrom: { type: string, format: date }
+        effectiveTo: { type: string, format: date, nullable: true }
+        reviewerId: { type: integer, format: int64, nullable: true }
+        status:
+          type: string
+          enum: [ACTIVE, SUPERSEDED, CLOSED]
+        createdAt: { type: string, format: date-time }
+
+    CarePlanCreate:
+      type: object
+      required: [elderId, effectiveFrom]
+      properties:
+        elderId: { type: integer, format: int64 }
+        planNo:
+          type: string
+          description: 不传则生成 CP-yyyyMMddHHmmss；传了撞已有号直接 400
+        careLevel: { type: string, enum: [自理, 半失能, 失能, 特级] }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              frequency: { type: string }
+          description: 必须是数组，传对象/字符串一律 400
+        effectiveFrom: { type: string, format: date }
+        effectiveTo: { type: string, format: date, nullable: true }
+        reviewerId: { type: integer, format: int64 }
+
+    CarePlanUpdate:
+      type: object
+      properties:
+        careLevel: { type: string, enum: [自理, 半失能, 失能, 特级] }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              frequency: { type: string }
+        effectiveFrom: { type: string, format: date }
+        effectiveTo: { type: string, format: date }
+        status: { type: string, enum: [ACTIVE, SUPERSEDED, CLOSED] }
+
+    CareTask:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        planId: { type: integer, format: int64, nullable: true }
+        elderId: { type: integer, format: int64 }
+        executorId: { type: integer, format: int64, nullable: true }
+        orgId: { type: integer, format: int64, nullable: true }
+        shiftDate: { type: string, format: date }
+        timeSlot:
+          type: string
+          nullable: true
+          enum: [早, 中, 晚, 夜间]
+        content: { type: string, maxLength: 255 }
+        status:
+          type: string
+          enum: [PENDING, DONE, SKIPPED]
+        doneAt: { type: string, format: date-time, nullable: true }
+        recordId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 完成后回填，指向 care_records
+        idempotencyKey:
+          type: string
+          example: T-9963f6ee4cab70413db890ee029ed83e7daa5b83
+          description: 永久唯一白名单列，NOT NULL，裸唯一键
+        createdAt: { type: string, format: date-time }
+        overdueDays:
+          type: integer
+          format: int64
+          nullable: true
+          description: 逾期天数（今天 - 班次日期）；仅「PENDING 且班次日期早于今天」有值，服务端算，口径同 overdue=true
+
+    CareTaskHandover:
+      type: object
+      description: 交接班小结（v5.27）。各班次 `total` 之和恒等于同日任务清单 total（同一份 wrapper 口径）
+      properties:
+        date: { type: string, example: 2026-12-27 }
+        overdue:
+          type: integer
+          format: int64
+          description: 该日之前仍待执行的条数（与工作台逾期数、逾期清单同一口径）
+          example: 2
+        mine: { type: boolean, description: 是否只看我名下（回显）, example: true }
+        groupBy:
+          type: string
+          enum: [slot, org, team]
+          description: 摊开维度回显（v5.28 / v5.30）；不传时的实际值是 slot
+          example: team
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              slot:
+                type: string
+                nullable: true
+                description: 班次时段（只在 groupBy=slot 时给）；null = 没填时段那一桶（只在有这类任务时出现）
+                example: 早
+              orgId: { type: integer, format: int64, description: 院区 id（只在 groupBy=org 时给；0 = 公共池）, example: 4 }
+              orgName: { type: string, description: 院区名（只在 groupBy=org 时给）, example: 示范养老机构-二院区 }
+              team: { type: string, nullable: true, description: 班组名（只在 groupBy=team 且该行是真实班组时给；两个兜底桶为 null）, example: 早班组 }
+              teamLabel: { type: string, description: 行标签（只在 groupBy=team 时给）：班组名，或「未派单（人还没派）」「执行人未编班组」, example: 早班组 }
+              total: { type: integer, format: int64, example: 6 }
+              done: { type: integer, format: int64, example: 4 }
+              pending: { type: integer, format: int64, example: 1 }
+              skipped: { type: integer, format: int64, example: 1 }
+    CareTaskCreate:
+      type: object
+      required: [elderId, shiftDate, content]
+      properties:
+        planId: { type: integer, format: int64, nullable: true }
+        elderId: { type: integer, format: int64 }
+        executorId: { type: integer, format: int64 }
+        orgId: { type: integer, format: int64 }
+        shiftDate: { type: string, format: date }
+        timeSlot: { type: string, enum: [早, 中, 晚, 夜间] }
+        content: { type: string, maxLength: 255 }
+        idempotencyKey:
+          type: string
+          maxLength: 64
+          description: 不传则服务端派生；传了撞已有键返回 400「任务已存在」
+
+    CareTaskDone:
+      type: object
+      properties:
+        note:
+          type: string
+          description: 追加到记录内容尾部（用「；」连接任务原文）
+        category: { type: string, enum: [生活照料, 护理, 安全, 文娱] }
+        attachments: {}
+        source:
+          type: string
+          enum: [APP, WEB, IMPORT]
+          description: 记录来源；移动端传 APP，不传默认 WEB（v2.5 起支持）
+
+    CareTaskBulkAssign:
+      type: object
+      required: [ids, executorId]
+      properties:
+        ids:
+          type: array
+          description: 任务 id 列表；服务端按 LinkedHashSet 去重后作为 requested；一次最多 200 条，空数组 / 含 null 或 ≤0 一律 400
+          items: { type: integer, format: int64 }
+        executorId:
+          type: integer
+          format: int64
+          description: 目标执行人，必须命中 GET /care-tasks/executors 目录（未启用 / 无执行权限 / 授权不在生效期 / 在别的院区都不在目录内）
+    CareTaskBulkAssignResult:
+      type: object
+      properties:
+        requested:
+          type: integer
+          description: 去重后的入参条数
+        assigned:
+          type: integer
+          description: 实际写入条数，成功时等于 requested
+        executorId: { type: integer, format: int64 }
+        executorName: { type: string, nullable: true }
+        orgMoved:
+          type: integer
+          description: 原本无院区、已随执行人落院区的条数
+    CareTaskExecutor:
+      type: object
+      properties:
+        id: { type: integer, format: int64, example: 13 }
+        username: { type: string, example: staff1 }
+        real_name: { type: string, example: 王护理 }
+        teamName:
+          type: string
+          nullable: true
+          example: 早班组
+          description: 班组名（users.team_name，v5.48）；没编班组为 null。只用于展示，不参与派单校验
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 数据范围内第一个院区 id；账号没有绑定院区时为 null
+        orgName: { type: string, nullable: true, example: 示范养老机构 }
+    CareRecord:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        elderId: { type: integer, format: int64 }
+        taskId: { type: integer, format: int64, nullable: true }
+        executorId: { type: integer, format: int64, nullable: true }
+        orgId: { type: integer, format: int64, nullable: true }
+        shiftDate: { type: string, format: date }
+        category:
+          type: string
+          nullable: true
+          enum: [生活照料, 护理, 安全, 文娱]
+        content: { type: string }
+        attachments: { type: string, nullable: true, description: JSON 数组文本 }
+        source:
+          type: string
+          enum: [APP, WEB, IMPORT]
+        recordNo:
+          type: string
+          example: CR20261226-0007
+          description: 永久唯一白名单列；表无 deleted_at，禁删
+        createdAt: { type: string, format: date-time }
+
+    CareRecordCreate:
+      type: object
+      required: [elderId, content]
+      properties:
+        elderId: { type: integer, format: int64 }
+        taskId: { type: integer, format: int64, nullable: true }
+        executorId: { type: integer, format: int64, description: 不传取当前登录用户 }
+        orgId: { type: integer, format: int64 }
+        shiftDate: { type: string, format: date, description: 不传取当天 }
+        category: { type: string, enum: [生活照料, 护理, 安全, 文娱] }
+        content: { type: string }
+        attachments:
+          type: array
+          items: {}
+        source: { type: string, enum: [APP, WEB, IMPORT] }
+
+    Attachment:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        bizType: { type: string, example: care_record }
+        bizId: { type: integer, format: int64 }
+        fileName: { type: string }
+        filePath: { type: string }
+        mime: { type: string, nullable: true }
+        sizeBytes: { type: integer, format: int64, nullable: true }
+        uploaderId: { type: integer, format: int64, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    AttachmentCreate:
+      type: object
+      required: [bizType, bizId, fileName, filePath]
+      properties:
+        bizType: { type: string, example: care_record }
+        bizId: { type: integer, format: int64 }
+        fileName: { type: string }
+        filePath:
+          type: string
+          description: 对象存储路径；PoC 只登记，不校验文件是否存在
+        mime: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+
+    PageOfCarePlan:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/CarePlan' }
+
+    PageOfCareTask:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/CareTask' }
+
+    PageOfCareRecord:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/CareRecord' }
+
+    PageOfAttachment:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/Attachment' }

@@ -1,0 +1,458 @@
+openapi: 3.1.0
+info:
+  title: 康养 SaaS · 品牌与主题（白标）契约
+  version: 0.1.0
+  description: |
+    T1「品牌链路」契约（T1.1 落地；实现见 T1.2–T1.4）。目标是把 `tenant_brands` 这张已有表接成
+    「租户 + 品牌包 → 各端即时生效、不重新发版」的呈现层链路（需求 §8），
+    对应验收故事 §12 US-05「实施配置品牌后即刻生效」。
+    实测计数：4 条路径 / 5 个操作 / 10 个 schema / 1 个 parameter（T1 不做菜单树、ui-schema、terms 端点）；
+    对齐 `docs/contracts/platform.yaml`、`dashboard.yaml` 的 OpenAPI 3.1.0 风格；
+    数据源 `db/migration/V1__l0_core.sql` 的 tenant_brands / tenant_terms / tenant_domains（V1 已建表，T1 不改表、无新增迁移）。
+
+    ── 通道与端点 ──
+    1) GET /api/v1/brand/bootstrap?tenantCode=xxx：**匿名**（登录前，用于登录页换肤）。
+       T1.1 已加进 JwtAuthInterceptor.PUBLIC_PATHS（此前只有两个登录端点），
+       并标 @TenantIgnore —— tenant_brands 有 tenant_id 列，不走租户插件的自动拼接，
+       由服务端按 tenantCode 自行限定到单行，等价于一次显式、可审计的跨租户读。
+    2) GET /api/v1/brand：登录后（租户 token），**不接受任何租户参数**，
+       tenantId 一律从 TenantContext 取，防止客户端伪造租户编码读别人的品牌包。
+    3) GET / PUT /api/v1/platform/tenants/{id}/brand：平台通道配置读写，
+       平台 token 专用，租户 token 打进来由通道互斥挡 403（沿用 JwtAuthInterceptor）。
+    4) POST /api/v1/platform/tenants/{id}/brand/preview：**只读预演**，不写库、不写审计，
+       与 PUT 共用同一份 validate + derive（守 v5.1「预演与真换档不能两套账」纪律）。
+
+    ── 呈现层边界（需求 §3 / §8 硬护栏）──
+    - 主题只做呈现层，**绝不承载权限逻辑**：不返回权限点、菜单裁剪、数据范围、权益集合。
+    - 不做皮肤级：不允许自定义 CSS/HTML、脚本注入、拖拽布局、每租户独立页面结构。
+      所有可写字段都是**白名单枚举或受控原语**（hex 主色 + 预设枚举 + URL 白名单）。
+    - 平台配置写路径必须 @Audit(action="platform.tenant.brand.update", module="platform",
+      resourceType="tenant", resourceIdArg=0)；GET / bootstrap / preview 一律**不写审计**
+      （观测/预演不写库，防写放大，见 v5.7 结论）。
+
+    ── 防租户枚举（匿名 bootstrap 的三条硬约束）──
+    ① 响应字段集合**恒定**：租户不存在、租户停用、无品牌包、有品牌包，四种情况回同一套字段、
+       同一个 HTTP 200 与同一句话术，只有值不同（默认包 = 内置兜底品牌）。
+       禁止回 default=true / exists / tenantId / status 之类能区分「有没有这个租户」的标志。
+    ② tenantCode 入参只做「大小写归一化 + 长度/字符集夹取」，不回显归一化后的编码，
+       错误信息统一为 40001「参数不合法」，不说「租户不存在」。
+    ③ 来源维度限流（建议 60 次/分钟/IP，纯内存桶、不写库、不引 Redis，与 v5.5 LoginGuard 同一脉）；
+       超限回 42900，话术不透露阈值与剩余次数。
+
+    ── 品牌包与 token 派生 ──
+    - 租户可写的最小集：platformName、logoUrl、faviconUrl、colors.primary（hex）、
+      cssVars 的一组枚举（radius/density/fontScale/fontFamily/shadow/motion/glass/
+      loginLayout/sidebarStyle/darkMode/preset）、login 的文案与背景 URL。
+    - 其余全部**服务端派生**：主色 50–900 色阶、light-{3,5,7,8,9}、dark-2、
+      --color-on-primary（按对比度自动选黑/白）、语义色、字体族栈。
+      前端只负责把派生好的 cssVars 写进 :root，禁止前端再算一套色阶
+      （守「同一份口径只有一处实现」纪律，参 EntitlementService#featuresOf）。
+    - 白标必需字段之外（contrastPassed、status、updatedBy、updatedAt、themeVersion 内部来源）
+      只出现在平台侧 BrandConfig，不出现在匿名/租户侧 BrandPackage。
+
+    ── 可读性与对比度底线（需求 §8）──
+    - 服务端用 WCAG 相对亮度公式校验正文 ≥ 4.5:1（品牌主色对白底 / onPrimary 对主色两处都算）。
+    - 不达标：**回退到上一个合规主色（或内置默认色）** + contrast_passed=0 + 写告警日志，
+      并在 BrandUpdateResult.validation 里回显式话术；不阻断保存，但界面必须红字提示。
+    - 养老场景中老年用户多，「长辈模式」（fontScale/density 组合）与 prefers-reduced-motion
+      降级是必选项，不是可选项。
+
+    ── 缓存与生效 ──
+    - BrandService 按 tenant 缓存**整份品牌包**（不许只缓存 colors，否则名称与色阶会互相矛盾），
+      TTL 默认 60 秒（kangyang.brand.cache.ttl-seconds）。
+    - 跨实例一致性沿用 v5.3 代际号：CacheEpochService 新增 scope **brand**，
+      PUT 写库与 bump(tenantId, "brand") 在**同一事务**里；命中缓存前比对库里代际号，
+      不一致即重算。**不需要 afterCommit 补刀**（代际号与业务写入同事务，语义见 V9 注释）。
+    - `AGENTS.md` **规则 33** 的 scope 白名单已由四个补为五个（含 `brand`，T1.1），
+      `CacheEpochService` 的常量与类注释同步；`cache_epochs.scope` 是 VARCHAR(16)，**无需新增迁移**。
+      `V9__core_cache_epochs.sql` 注释里的 scope 列表仍写四个——已发布迁移属规则 2 / 规则 5 红线，未改，待人工确认。
+    - themeVersion 是品牌包的单调递增版本号，供前端做 localStorage 缓存键与冒烟断言；
+      每次 PUT +1，preview 不 +1。
+    - 结论口径：通过本组 PUT 做的变更，各端**下一个请求**即生效；直接 SQL 改库不在保证内。
+
+    ── 错误码沿用 ──
+    40001 PARAM_INVALID(400) / 40100 UNAUTHORIZED(401) / 40300 FORBIDDEN(403，通道互斥) /
+    40400 NOT_FOUND(404，平台侧租户不存在) / 42900 TOO_MANY_REQUESTS(429，匿名限流) /
+    50001 BIZ_ERROR(400)
+
+    ── T1 明确不做（留给 T2/T3）──
+    菜单树下发（L2）、ui_schemas 驱动、字段级裁决（L4，卡在 AGENTS.md 规则 7 的 Q3/Q5）、
+    feature_flags 灰度（L6）、tenant_terms 术语表 / i18n、邮件与报表模板渲染、
+    独立域名与证书（tenant_domains）、移动端包名、品牌包历史版本回滚接口。
+
+servers:
+  - url: http://127.0.0.1:38080
+tags:
+  - name: brand
+    description: 租户侧品牌包（匿名 bootstrap 与登录后读取）
+  - name: platform-brand
+    description: 平台侧品牌配置、只读预演
+
+paths:
+  /api/v1/brand/bootstrap:
+    get:
+      tags: [brand]
+      summary: 登录页品牌预取（匿名，防租户枚举）
+      description: |
+        登录页输完/改完租户编码时调用，返回该租户的白标包供即时换肤。
+        服务端按 tenantCode 上限一行读 tenant_brands，查不到就用内置默认包。
+        **四种情况响应结构完全一致**（字段集合、状态码、话术都不变），不给枚举信道。
+        不写审计、不改缓存代际号、不 bump themeVersion。
+      parameters:
+        - name: tenantCode
+          in: query
+          required: true
+          description: 租户编码；服务端归一化并夹取长度/字符集，不回显
+          schema: { type: string, maxLength: 64, example: DEMO }
+      responses:
+        '200':
+          description: 白标包（结构恒定，含默认包兜底）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/BrandPackage'
+        '400':
+          description: tenantCode 缺失或含非法字符（40001，统一话术「参数不合法」）
+        '429':
+          description: 匿名来源限流（42900 + Retry-After，话术不透露阈值）
+
+  /api/v1/brand:
+    get:
+      tags: [brand]
+      summary: 登录后读取当前租户品牌包
+      description: |
+        租户 token 专用，tenantId 从 TenantContext 取，**不接受任何租户参数**。
+        与 bootstrap 共用同一份 BrandService#packageOf 与同一个 BrandPackage schema，
+        不会出现「登录页一套、登录后一套」。平台 token 打进来由通道互斥挡 403。
+        缓存命中前比对 cache_epochs(scope=brand) 代际号。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 当前租户白标包
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/BrandPackage'
+        '401':
+          description: 未登录或 token 失效（40100）
+        '403':
+          description: 平台 token 打租户端点（40300，通道互斥）
+
+  /api/v1/platform/tenants/{id}/brand:
+    get:
+      tags: [platform-brand]
+      summary: 平台侧读取租户品牌配置（含内部状态）
+      description: |
+        平台 token 专用。与租户侧的区别：多回 contrastPassed / status / updatedBy /
+        updatedAt，供「品牌配置」页显示校验结果与上次修改人。只读、不写审计。
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: 品牌配置
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/BrandConfig'
+        '401':
+          description: 未带 token（40100）
+        '403':
+          description: 租户 token 打平台端点（40300）
+        '404':
+          description: 租户不存在（40400）
+    put:
+      tags: [platform-brand]
+      summary: 平台侧保存品牌配置（写审计 + 对比度校验 + 代际号 bump）
+      description: |
+        一次事务内落三件事：写 tenant_brands 活跃行（软删旧行/原地更新按实现定，
+        但必须满足 uniq_brand_active 唯一约束）→ contrast_passed 回写 →
+        bump(tenantId, "brand") + themeVersion + 1。
+        与 preview **共用同一份 validate + derive**：不允许「预览合规、保存却回退」两套账。
+        @Audit(action="platform.tenant.brand.update", module="platform",
+        resourceType="tenant", resourceIdArg=0)。
+        保存成功响应带 note 原文，供前端 toast 逐字展示（项目既有话术纪律）。
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BrandUpdateCmd'
+      responses:
+        '200':
+          description: 保存结果（含校验结论与话术）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/BrandUpdateResult'
+        '400':
+          description: 参数不合法（40001）：主色非 hex、枚举值非法、名称超长、URL 不在白名单
+        '401':
+          description: 未带 token（40100）
+        '403':
+          description: 租户 token 打平台端点（40300）
+        '404':
+          description: 租户不存在（40400）
+
+  /api/v1/platform/tenants/{id}/brand/preview:
+    post:
+      tags: [platform-brand]
+      summary: 品牌配置只读预演（不写库、不写审计、不 bump）
+      description: |
+        与 PUT 共用同一份 validate + derive，回答「假如保存会长什么样」。
+        守 v5.1 纪律：只读端点不写库、不写审计、不改 themeVersion、不改代际号。
+        前端「先看效果」按钮调它；PUT 写库前算一次、写库后把结果塞进响应，
+        两次结论必须一致（冒烟要断言这条）。
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BrandUpdateCmd'
+      responses:
+        '200':
+          description: 假如生效的品牌包 + 校验结论
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/BrandPreview'
+        '400':
+          description: 参数不合法（40001，与 PUT 同一套校验器、同一批话术）
+        '401':
+          description: 未带 token（40100）
+        '403':
+          description: 租户 token 打平台端点（40300）
+        '404':
+          description: 租户不存在（40400）
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    TenantId:
+      name: id
+      in: path
+      required: true
+      description: 租户 id（平台通道，不依赖 X-Tenant-Id）
+      schema: { type: integer, format: int64, example: 1 }
+  schemas:
+    ApiResult:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: 0 表示成功
+        message:
+          type: string
+        data: {}
+    BrandColors:
+      type: object
+      description: |
+        只有 primary 可写；其余由服务端从 primary 派生（色阶 / 语义色 / onPrimary 自动黑白）。
+        前端不得自行算色阶，避免与服务端两套口径。
+      required: [primary]
+      properties:
+        primary:
+          type: string
+          description: 品牌主色 hex（#RRGGBB，大写归一）
+          example: '#2F6FED'
+        onPrimary:
+          type: string
+          description: 主色上的文字色，按对比度自动选 #FFFFFF 或 #1F2733（只读）
+        light3: { type: string, description: '派生色阶（只读）' }
+        light5: { type: string }
+        light7: { type: string }
+        light8: { type: string }
+        light9: { type: string }
+        dark2: { type: string }
+        semantic:
+          type: object
+          description: 成功/警告/危险/信息语义色（只读，可由 preset 覆盖）
+          additionalProperties: { type: string }
+    BrandCssVars:
+      type: object
+      description: |
+        全部字段为**白名单枚举**，服务端逐项校验，非法值 40001。
+        这是「主题级定制」的全部可配空间，不给自定义 CSS/HTML/脚本。
+      properties:
+        preset:
+          type: string
+          enum: [WARM_DAWN, BAMBOO, OCEAN, HIGH_CONTRAST, MIDNIGHT, CUSTOM]
+          description: 预置主题；CUSTOM 表示由 primary + 下列枚举自由组合
+        radius:
+          type: string
+          enum: [SMALL, MEDIUM, LARGE]
+          description: 圆角档位 → --ky-radius-*
+        density:
+          type: string
+          enum: [COMPACT, COMFORT, LOOSE]
+          description: 密度档位 → --ky-space-*；LOOSE 用于长辈模式
+        fontScale:
+          type: string
+          enum: [NORMAL, LARGE, XLARGE]
+          description: 字号倍率；基础字号 ≥15px，XLARGE 下正文 ≥18px
+        fontFamily:
+          type: string
+          enum: [SYSTEM, SERIF, ROUNDED]
+          description: 字体族栈（内置三套，不接受任意字体名）
+        shadow:
+          type: string
+          enum: [FLAT, SOFT, GLASS]
+        motion:
+          type: string
+          enum: [OFF, REDUCED, FULL]
+          description: 与 prefers-reduced-motion 取严；OFF 用于长辈模式
+        glass:
+          type: boolean
+          description: 玻璃拟态开关（只影响呈现层）
+        loginLayout:
+          type: string
+          enum: [SPLIT, CENTER, FULLSCREEN, BRAND_WALL]
+          description: 登录页四种预置布局变体
+        sidebarStyle:
+          type: string
+          enum: [SOLID, GLASS, THIN_LINE]
+        darkMode:
+          type: string
+          enum: [LIGHT, DARK, AUTO]
+          description: AUTO 跟随 prefers-color-scheme
+    BrandLogin:
+      type: object
+      description: 登录页文案与背景，URL 走白名单（只允许平台侧上传后返回的相对/受控 URL）
+      properties:
+        welcomeText: { type: string, maxLength: 64 }
+        subtitle: { type: string, maxLength: 96 }
+        backgroundUrl: { type: string, maxLength: 255, nullable: true }
+        illustrationUrl: { type: string, maxLength: 255, nullable: true }
+    BrandPackage:
+      type: object
+      description: |
+        **白标包**：匿名 bootstrap 与登录后 GET /brand 的唯一响应体。
+        字段集合恒定，不含任何租户存在性/状态/内部标识字段。
+      required: [platformName, colors, cssVars, login, themeVersion]
+      properties:
+        platformName:
+          type: string
+          description: 平台名（多端一致，用于 document.title / 侧栏 / 登录页 / 邮件页脚）
+        logoUrl: { type: string, nullable: true }
+        faviconUrl: { type: string, nullable: true }
+        colors:
+          $ref: '#/components/schemas/BrandColors'
+        cssVars:
+          $ref: '#/components/schemas/BrandCssVars'
+        login:
+          $ref: '#/components/schemas/BrandLogin'
+        themeVersion:
+          type: integer
+          description: 品牌包版本，PUT +1；前端用它做 localStorage 缓存键与生效断言
+    BrandValidation:
+      type: object
+      description: 服务端对比度校验结论（唯一裁决，前端只做镜像预览）
+      required: [contrastRatio, passed, fallbackApplied, warnings]
+      properties:
+        contrastRatio:
+          type: number
+          format: double
+          description: 主色对白底的 WCAG 对比度比值（保留两位）
+        passed:
+          type: boolean
+          description: 正文是否 ≥ 4.5:1
+        fallbackApplied:
+          type: boolean
+          description: 是否已回退到上一个合规主色 / 内置默认色
+        warnings:
+          type: array
+          items: { type: string }
+          description: 人话提示（如「品牌色对比度 3.1:1 未达 4.5:1，已回退为 #2F6FED」）
+    BrandUpdateCmd:
+      type: object
+      description: 平台侧可写字段；PUT 与 preview 共用，校验器只有一份
+      required: [platformName, colors]
+      properties:
+        platformName: { type: string, maxLength: 128 }
+        logoUrl: { type: string, maxLength: 255, nullable: true }
+        faviconUrl: { type: string, maxLength: 255, nullable: true }
+        colors:
+          type: object
+          required: [primary]
+          properties:
+            primary: { type: string, description: '#RRGGBB' }
+        cssVars:
+          $ref: '#/components/schemas/BrandCssVars'
+        login:
+          $ref: '#/components/schemas/BrandLogin'
+    BrandConfig:
+      type: object
+      description: 平台侧配置视图 = 白标包 + 内部状态（不出现在租户/匿名响应里）
+      allOf:
+        - $ref: '#/components/schemas/BrandPackage'
+        - type: object
+          required: [contrastPassed, status]
+          properties:
+            contrastPassed: { type: boolean }
+            status: { type: integer, description: '1 正常 / 0 停用' }
+            updatedBy: { type: integer, nullable: true }
+            updatedAt: { type: string, nullable: true }
+    BrandPreview:
+      type: object
+      description: 假如生效的品牌包 + 校验结论；note 明确「本接口只读」
+      required: [package, validation, note]
+      properties:
+        package:
+          $ref: '#/components/schemas/BrandPackage'
+        validation:
+          $ref: '#/components/schemas/BrandValidation'
+        note:
+          type: string
+          description: 固定话术「本接口只读，一条配置都不会被改动」
+    BrandUpdateResult:
+      type: object
+      description: 保存结果；与 preview 共用同一份 validation 值
+      required: [config, validation, note]
+      properties:
+        config:
+          $ref: '#/components/schemas/BrandConfig'
+        validation:
+          $ref: '#/components/schemas/BrandValidation'
+        note:
+          type: string
+          description: 固定话术「已保存：各端下一个请求即生效，不发版；对比度未达标时已回退」

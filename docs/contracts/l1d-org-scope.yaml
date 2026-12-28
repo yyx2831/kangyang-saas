@@ -1,0 +1,375 @@
+openapi: 3.1.0
+info:
+  title: 康养 SaaS · L1d 院区数据范围补充契约
+  version: v2.7
+  description: |
+    本文件只描述 L1d 相对 L1c 的增量：照护任务读取/接单路径 + 长者档案读路径接入组织级数据范围
+    （user_roles.org_id + roles.data_scope_type + data_scope_details），以及随之新增的展示字段
+    orgName / executorName。未列出的接口与字段沿用 l1b-care.yaml / l1c-care-staff.yaml / l1a-elder.yaml。
+
+    范围解析（内核 DataScopeService）：
+    - ALL          → 整租户可见（tenantWide）
+    - ORG / SELF   → 用户绑定的组织本身
+    - UPWARD       → organizations.path LIKE '<绑定组织 path>%'（含下级院区）
+    - CUSTOM       → data_scope_details(role_id, org_id) 枚举
+    - 多角色取并集；一条组织绑定都没有（user_roles.org_id 全为 0）→ 退化为租户级可见（过渡口径）
+
+    可见集口径：
+    - 抢单池 = 未指派（executor_id IS NULL）且 status=PENDING 且（org_id IS NULL 或 org_id ∈ 可见集）。
+      org_id IS NULL 视为「租户公共池」，对所有人可见（历史任务过渡口径）。
+    - 自己名下任务不受院区校验。
+    - 管理侧（data.care.manage）列表/详情不按院区收窄，仅派单目录按自身范围过滤。
+
+    档案读路径口径（v2.7，不改表）：
+    - 档案归属院区 = current_bed_id → beds.org_id → 沿 organizations.path 向上取最近 ORG/CAMPUS 节点。
+    - 执行侧（无 data.elder.manage）收窄：列表 SQL 层过滤；GET /elders/{id} 与 /elders/{id}/contacts
+      跨院区 403「该长者档案属于其他院区，不在你的数据范围」。
+    - 管理侧（有 data.elder.manage）全量，不收窄。
+    - 无床位档案（新建/已退院）按租户公共池放行，两侧执行侧均可读。
+    - 判定按组织 id 精确比对，与任务侧同口径；不使用 path 前缀匹配（绑机构根会放行其下所有子院区）。
+    - 转床后可见性随 current_bed_id 立即翻转，无需回写字段。
+
+    错误码沿用：40001 PARAM_INVALID(400) / 40300 FORBIDDEN(403) / 40400 NOT_FOUND(404) / 50001 BIZ_ERROR(400)
+servers:
+  - url: http://127.0.0.1:38080
+tags:
+  - name: care-tasks
+    description: 照护任务（manage 或 execute，叠加组织级数据范围）
+  - name: care-executors
+    description: 派单目录（仅 manage，按调用者范围过滤）
+  - name: elders-scope
+    description: 长者档案读路径（manage 或 execute，叠加院区范围）
+
+paths:
+  /api/v1/elders:
+    get:
+      tags: [elders-scope]
+      summary: 档案列表（执行侧叠加院区范围）
+      description: |
+        权限：data.elder.manage 或 data.care.execute。
+        无 data.elder.manage 时在 SQL 层加范围条件：
+          current_bed_id IS NULL OR current_bed_id IN (
+            select b.id from beds b join organizations ob on ob.id = b.org_id
+            where 该床位所在组织路径向上归到的最近 ORG/CAMPUS 节点 id ∈ 可见集)
+        即「无床位按租户公共池放行、有床位按院区判定」。管理侧不加条件。
+        每条记录带 orgName（床位所属最近 ORG/CAMPUS 节点名，无床位时省略）。
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 10 }
+        - name: keyword
+          in: query
+          description: 匹配 elderNo / name
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [IN_CARE, LEFT, DISCHARGED] }
+      responses:
+        '200':
+          description: 成功，data 为分页结果，records 为 ElderVO（新增 orgName）
+
+  /api/v1/elders/{id}:
+    get:
+      tags: [elders-scope]
+      summary: 档案详情（跨院区 403）
+      description: |
+        权限：data.elder.manage 或 data.care.execute。
+        先判存在（404「老人档案不存在：{id}」），再判院区：执行侧跨院区 → 403
+        「该长者档案属于其他院区，不在你的数据范围」；管理侧跳过院区判定。
+        床位为空时按租户公共池放行。响应带 orgName。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: 成功，data 为 ElderVO }
+        '403': { description: 跨院区 }
+        '404': { description: 档案不存在 }
+
+  /api/v1/elders/{id}/contacts:
+    get:
+      tags: [elders-scope]
+      summary: 紧急联系人列表（与档案同口径，跨院区 403）
+      description: |
+        权限：data.elder.manage 或 data.care.execute。院区判定与 GET /elders/{id} 完全一致
+        （先存在后范围），避免「档案看不了但联系人能看」的侧门。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: 成功，data 为联系人数组 }
+        '403': { description: 跨院区 }
+        '404': { description: 档案不存在 }
+
+  /api/v1/care-tasks:
+    get:
+      tags: [care-tasks]
+      summary: 任务列表（叠加院区范围）
+      description: |
+        权限：data.care.manage 或 data.care.execute。
+        execute 可见集 = 自己名下 ∪ (未指派 ∧ PENDING ∧ (org_id IS NULL ∨ org_id ∈ 可见集))。
+        跨院区未指派任务不进列表；管理侧仍按请求参数查询全量。
+        每条记录带 orgName（org_id 为空时省略）与 executorName（服务端补齐，跨院区执行人也能显示姓名）。
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 10 }
+        - name: shiftDate
+          in: query
+          schema: { type: string, format: date }
+        - name: elderId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: executorId
+          in: query
+          description: 仅 manage 生效；execute 调用时该参数被忽略
+          schema: { type: integer, format: int64 }
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, DONE, SKIPPED] }
+      responses:
+        '200':
+          description: 成功，data 为分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PageOfCareTask' }
+    post:
+      tags: [care-tasks]
+      summary: 建任务并落院区（orgId 四级回退）
+      description: |
+        权限仅 data.care.manage。org_id 取值顺序：请求 orgId > 执行人绑定组织 > 建单人绑定组织 > null。
+        executorId 为空即进抢单池（落到上面解析出的院区）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskCmd' }
+      responses:
+        '200':
+          description: 成功，data 为创建的 CareTask（含 orgId/orgName）
+
+  /api/v1/care-tasks/{id}:
+    get:
+      tags: [care-tasks]
+      summary: 任务详情（跨院区 403）
+      description: |
+        权限：data.care.manage 或 data.care.execute。
+        execute 调用时：任务不属于自己且非 PENDING 抢单池 → 403；任务属于其他院区 → 403
+        「该任务属于其他院区，不在你的数据范围」（院区判定先于归属判定）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CareTask' }
+        '403':
+          description: 跨院区或他人已接
+        '404':
+          description: 任务不存在
+
+  /api/v1/care-tasks/executors:
+    get:
+      tags: [care-executors]
+      summary: 派单目录（按调用者数据范围过滤）
+      description: |
+        权限仅 data.care.manage。返回本租户持有 data.care.execute、status=1、未逻辑删除，
+        且 org_id ∈ 调用者可见集的账号（未绑定组织者放行）；每项带 orgId/orgName，供下拉显示「姓名（账号·院区）」。
+        跨院区护理员不出现，避免派出去的单对方接不了。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/CareExecutor' }
+
+  /api/v1/care-tasks/{id}/claim:
+    post:
+      tags: [care-tasks]
+      summary: 接单（先判院区，再 CAS 抢占）
+      description: |
+        权限：data.care.manage 或 data.care.execute。判定顺序：任务存在 → 院区在范围内 →
+        已是自己（幂等 200）→ 他人已接（403）→ 非 PENDING（400）→ CAS 更新，影响 0 行即
+        403「该任务刚被他人接单」。跨院区 → 403「该任务属于其他院区，不在你的数据范围」。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功，data 为接单后的 CareTask
+        '400':
+          description: 任务状态不是 PENDING
+        '403':
+          description: 跨院区 / 已被他人接单
+        '404':
+          description: 任务不存在
+
+  /api/v1/care-tasks/{id}/done:
+    post:
+      tags: [care-tasks]
+      summary: 完成任务（不校验院区，只校验归属）
+      description: |
+        已指派给当前用户即可执行，不看院区（派给你就该能做完）；未指派 → 400「请先接单」，
+        他人任务 → 403。成功后同事务写护理记录，care_records.org_id 继承任务 org_id。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CareTaskDone' }
+      responses:
+        '200':
+          description: 成功，data.status=DONE、data.recordId 指向新建记录
+        '400':
+          description: 未接单 / 状态非 PENDING
+        '403':
+          description: 非本人任务
+
+  /api/v1/care-tasks/{id}/skip:
+    post:
+      tags: [care-tasks]
+      summary: 跳过任务（不校验院区，只校验归属）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 成功，data.status=SKIPPED
+        '400':
+          description: 未接单 / 状态非 PENDING
+        '403':
+          description: 非本人任务
+
+components:
+  schemas:
+    ApiEnvelope:
+      type: object
+      properties:
+        code: { type: integer, description: 0 为成功 }
+        message: { type: string }
+        data: {}
+
+    PageOfCareTask:
+      type: object
+      properties:
+        total: { type: integer, format: int64 }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items: { $ref: '#/components/schemas/CareTask' }
+
+    CareTask:
+      type: object
+      description: 在 L1c 字段基础上新增 orgId / orgName / executorName
+      properties:
+        id: { type: integer, format: int64 }
+        tenantId: { type: integer, format: int64 }
+        planId: { type: integer, format: int64, nullable: true }
+        elderId: { type: integer, format: int64 }
+        executorId: { type: integer, format: int64, nullable: true, description: 为空表示未指派 }
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 任务所属院区/机构；为空表示租户公共池（历史任务过渡口径）
+        orgName:
+          type: string
+          nullable: true
+          description: 服务端按 orgId 回查 organizations.name 补齐，不落库
+        executorName:
+          type: string
+          nullable: true
+          description: 服务端按 executorId 回查 users.real_name 补齐，不落库（跨院区执行人不在派单目录里）
+        shiftDate: { type: string, format: date }
+        timeSlot: { type: string, enum: [早, 中, 晚, 夜间], nullable: true }
+        content: { type: string }
+        status: { type: string, enum: [PENDING, DONE, SKIPPED] }
+        doneAt: { type: string, format: date-time, nullable: true }
+        recordId: { type: integer, format: int64, nullable: true }
+
+    CareTaskCmd:
+      type: object
+      required: [elderId, shiftDate, content]
+      properties:
+        elderId: { type: integer, format: int64 }
+        planId: { type: integer, format: int64, nullable: true }
+        executorId: { type: integer, format: int64, nullable: true, description: 为空即进抢单池 }
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 显式指定院区；不传则按执行人/建单人绑定组织回退，都没有则落 null
+        shiftDate: { type: string, format: date }
+        timeSlot: { type: string, enum: [早, 中, 晚, 夜间] }
+        content: { type: string, maxLength: 255 }
+
+    CareTaskDone:
+      type: object
+      properties:
+        note: { type: string }
+        category: { type: string, enum: [生活照料, 护理, 安全, 文娱] }
+        attachments: {}
+        source: { type: string, enum: [APP, WEB, IMPORT], default: WEB }
+
+    CareExecutor:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        real_name: { type: string }
+        orgId: { type: integer, format: int64, nullable: true }
+        orgName: { type: string, nullable: true }
+
+    ElderVO:
+      type: object
+      description: 在 l1a-elder.yaml 的 ElderVO 基础上新增 orgName（v2.7），其余字段不变
+      properties:
+        id: { type: integer, format: int64 }
+        currentBedId:
+          type: integer
+          format: int64
+          nullable: true
+          description: 为空表示未入住/已退院，档案按租户公共池对所有执行侧可见
+        orgName:
+          type: string
+          nullable: true
+          description: 床位所属最近 ORG/CAMPUS 节点名，服务端补齐不落库；无床位时省略

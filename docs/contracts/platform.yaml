@@ -1,0 +1,1754 @@
+openapi: 3.1.0
+info:
+  title: 康养 SaaS · 平台运营平面契约
+  version: v4.8
+  description: |
+    平台平面（跨租户运营）契约。整个 `/api/v1/platform/**` 是一条与租户通道并列的独立通道：
+
+    通道隔离（内核 JwtAuthInterceptor）：
+    - 平台 token：`tid=0` + `plt=1`，由 `POST /api/v1/platform/auth/login` 发放，有效期 7200 秒。
+    - 租户 token：登录时写 `tid=<租户id>`，不带 `plt`。
+    - 平台 token 请求 `/api/v1/**`（非 platform 前缀）→ 403「平台账号不能访问租户接口」。
+    - 租户 token 请求 `/api/v1/platform/**` → 403「租户账号不能访问平台接口」。
+    - 平台通道跳过 `X-Tenant-Id` 与 token 租户的一致性校验（平台请求没有租户归属）。
+    - `/api/v1/platform/auth/login` 在 PUBLIC_PATHS 里，不需要 token。
+
+    身份来源：
+    - 账号：`users(tenant_id=0, user_type='PLATFORM')`。
+    - 授权：`platform_subjects(user_id, subject_type, status='ACTIVE', valid_from, valid_until)`。
+    - **不复用** `user_roles.org_id=0`：那是租户内的全局语境（该租户所有人共享），拿来当跨租户身份等于「谁都可能是平台」。
+
+    权限模型：平台接口**不加 `@RequiresPerm`**（平台主体没有权限点体系），登录成功即「可做平台运营动作」；
+    跨租户的聚合/导出授权走 `platform_tenant_grants`（`scope_type=AGGREGATE/EXPORT`），本轮未接。
+
+    本轮范围（v3.4）：平台登录/续期 + 租户总览/详情 + 启停（0 停用 / 1 正常 / 2 过期）+ 开通租户 + 开通即开套餐 +
+    换套餐/续约（原地改订阅） + 租户级权益覆盖（tenant_feature_overrides） + 功能目录 +
+    到期清扫（ACTIVE→GRACE→EXPIRED，定时 + 手动触发） + 平台审计日志查询 + **token 吊销（版本戳）与续期**
+    + 审计导出 CSV（v4.8，`/audit-logs/export`，与列表共用同一份筛选条件）。
+
+    开通租户（POST /tenants）在一次事务内落七件事：
+    tenant 行 → 顶层 organization（path 回写为 `/{orgId}/`）→ ORG_ADMIN 角色 →
+    7 个管理面权限点（core.user.manage / core.role.manage / data.elder.manage / data.bed.manage /
+    data.assess.manage / data.consent.manage / data.care.manage）→ 管理员 users 行 →
+    user_roles(org_id=0) → **tenant_subscriptions（planCode 对应的套餐，start_at=now，end_at=expire_at，status=ACTIVE）**。
+    未传 adminPassword 时服务端生成 12 位随机密码，**明文只在本次响应返回一次**，库里只存 BCrypt 哈希。
+    开通不含：床位与院区（租户自己建）、开通后不可改 code（要改等于重新开通）。
+    开通后的套餐与到期日由 `PUT /tenants/{id}/subscription` 改（v3.1）。
+
+    权益层（内核，与 RBAC 并列的第二道判定）：
+    - 判定顺序固定：**先权限点（@RequiresPerm）→ 后套餐**，都在 JwtAuthInterceptor#preHandle。
+      没权限 = 403「缺少权限点：xxx」；有权限但套餐没买 = 403 **40301 「套餐未包含该功能（code），请联系平台升级套餐」**。
+    - 功能码口径（POC 取舍）：`feature_catalog.code` 与权限点 code 同名（1:1），省掉映射表；
+      真实产品拆细「一个功能对多个权限点」时再建字典。
+    - 权益解析（v3.1）：EntitlementService 先读 `tenant_subscriptions(status IN ('ACTIVE','GRACE') 且有效期内)` 的唯一一条
+      （库层 `active_sub_key` 唯一保证）→ `plan_id` → `plan_features.feature_code`，得到套餐功能集合；
+      再读 `tenant_feature_overrides`（未软删、未过 `expire_at`）逐条叠加：`enabled=1` 授予（add）、`enabled=0` 收敛（remove）。
+      最终权益 = **套餐功能 ∪ 授予项 − 收敛项**。无订阅 = 空集 = 所有需要功能码的接口 40301（覆盖加不进来）。
+      先加后减，顺序不影响结果；同一条记录只留一条（唯一键 `uniq_override_active(tenant_id, active_feature_code)`）。
+    - 权益运营化（v3.1）两条口子：
+      **整档**只走换套餐（`PUT /subscription`，原地改 `plan_id`，不关旧开新）；**单项**只走覆盖（`POST/DELETE overrides`，只做增量/收敛）。
+      续约（`extendTo`）同时把 `tenants.expire_at` 一起顺延——租户侧登录读的是 tenants 的到期日，
+      只改订阅会出现「订阅续了但登录仍报已到期」。提前结束服务不做反向缩期，用 `PATCH status=2` 标记过期。
+    - 两档套餐：BASIC（4 项：档案 / 床位 / 评估 / 同意）、PRO（8 项：全含，含照护计划与照护执行）。
+    - 不缓存功能目录；权益快照按 tenant 缓存（v3.2）：TTL 默认 60 秒（`kangyang.entitlement.cache.ttl-seconds`），
+      条目到期时刻与订阅 `end_at`/`grace_until` 对齐（订阅一过期缓存立刻不再命中），
+      平台侧换档/续约/覆盖增删改后「立即 + afterCommit」双失效——所以**通过本组接口做的变更，下一个请求即生效**。
+      直接 SQL 改库不在这个保证内（要等 TTL 到期），那是运维手段、不是运营手段。
+      多实例部署需补「订阅/覆盖变更事件」广播或把缓存下沉 Redis，当前为单实例。
+
+    到期清扫（v3.3，内核 `SubscriptionSweeper`，定时 Job 与手动触发共用同一段代码）：
+    - 两段迁移，一次事务：① ACTIVE 且 `end_at<=now` 且 `grace_until>now` → GRACE；
+      ② `status IN ('ACTIVE','GRACE')` 且 `end_at<=now` 且（`grace_until` 空或 `<=now`）→ EXPIRED；
+      ③ 兜底「GRACE 且 `grace_until<=now`」（含 `end_at` 为空的历史行）→ EXPIRED。
+    - 转 EXPIRED 同步 `tenants.status=2`，但**只动原本 status=1（正常）的行**——运营手动停用（0）不被覆盖。
+    - 转 GRACE 时把 `tenants.expire_at` 顺延到 `grace_until`：租户侧登录读的是 tenants 的到期日，
+      不这么做「宽限期内重新登录会被服务已到期挡回」，宽限期等于摆设。转 EXPIRED 时把 `expire_at` 落回订阅真实 `end_at`。
+    - 权益缓存统一 `invalidateAfterCommit`（事务内清会让并发读者重新载入未提交的旧值）。
+    - 触达租户按 `Report.tenantIds` 逐个失效，不做全表清。
+    - 定时：`kangyang.subscription.sweep-cron`（默认 `0 5 * * * *`，每小时第 5 分钟）+ `sweep-enabled`（默认 true）；
+      手动：`POST /api/v1/platform/maintenance/sweep-subscriptions`，幂等（连续调用第二次 `changed=false`）。
+    - GRACE 状态下的权益判定：看 `grace_until`（为空时退 `end_at`），不看 `end_at`；ACTIVE 才用 `end_at` 卡。
+
+    审计日志（v3.3）：
+    - 复用既有 `audit_logs`，平台动作写入时 `tenant_id=0`；查询固定 `where tenant_id = 0`，
+      所以平台页面上看不到租户业务动作（那些行 `tenant_id>0`），这是通道隔离的延伸。
+    - `@Audit(action=...)` 拦的是平台运营动作（换档/覆盖/启停/开通/清扫/审计查询本身）。
+    - 记录 `operatorName` 取平台主体实名；`traceId` 与响应头 `X-Trace-Id` 同源，便于按一次操作回溯。
+
+    token 吊销与续期（v3.4，版本戳方案，不用内存黑名单）：
+    - 载体：`tenants.token_version` / `users.token_version` / `platform_subjects.token_version` 三列
+      （`V4__l1e_token_version.sql` 幂等添加，默认 0，表数不变）。租户 token 的 claims 带
+      `tv`（租户版本）与 `uv`（账号版本）；平台 token 不带版本戳，改判「账号 status=1 + 存在有效期内 ACTIVE 的 platform_subjects」。
+    - 校验：`JwtAuthInterceptor` 在「通道互斥」之后、「`X-Tenant-Id` 一致性」之前比对版本，
+      不一致或主体不可用 → **401 40100「登录状态已失效（已被吊销），请重新登录」**。
+      内核用 `TokenVersionService` 缓存 60 秒（`kangyang.auth.version-cache.ttl-seconds`），
+      所以「改库吊销」最多 60 秒生效；**走本组接口吊销（bump）会立即失效**。
+    - 吊销触发面：平台 `PATCH /tenants/{id}/status` 置 0 或 2（`status=1` 只清缓存不 +1）、
+      清扫把租户转 EXPIRED、账号被禁用/删除、手动 `POST /tenants/{id}/revoke-tokens`。
+      **恢复/启用不 +1**：恢复语义是让原会话继续；要强踢走手动吊销。
+    - 续期：`POST /auth/refresh`（平台，本组）与 `POST /api/v1/auth/refresh`（租户，见 core-account 契约），
+      用当前有效 Bearer 换新 token 并重查权限/主体；**被吊销的 token 来续期同样 401**（不做过期容忍）。
+      租户 token 打平台续期 → 403「租户账号不能访问平台接口」。
+
+    错误码沿用：40001 PARAM_INVALID(400) / 40100 UNAUTHORIZED(401，含「登录状态已失效」) / 40300 FORBIDDEN(403) /
+    **40301 ENTITLEMENT(403，套餐未包含该功能)** / 40400 NOT_FOUND(404) / 40901 IDEMPOTENT_REPLAY(409，租户编码重复) /
+    50001 BIZ_ERROR(400)
+
+    审计对象现状（v4.7）：
+    - 平台租户类动作（`platform.tenant.*`）从这一版起把入参里的租户 id 写进 `audit_logs.resource_id`，
+      审计行响应多一个 `target`：`{tenantId, code, name, state}`。
+    - `state` 五档：`NORMAL` 正常 / `DISABLED` 已停用 / `EXPIRED` 已过期 / `DELETED` 已删除 / `MISSING` 记录指向的机构已不存在。
+      判定的是**当前**状态（按 `tenants.deleted_at` 与 `status`），不是记录当时的快照——所以同一个机构被恢复后，
+      它的历史记录会回到 `NORMAL`。
+    - `targetDead=true` 只返回 `state` ∈ {DISABLED, EXPIRED, DELETED, MISSING} 的行。
+      `resource_id` 为空的历史记录（v4.7 之前写入的）**不参与**这个筛选，也不硬猜。
+    - 不把「`expire_at` 已过但 `status` 仍是 1」算失效：那是时间流逝造成的，等到期清扫落成 `status=2` 才进集合。
+
+servers:
+  - url: http://127.0.0.1:38080
+tags:
+  - name: platform-auth
+    description: 平台运营登录、续期与登录锁定台账（独立于租户登录）
+  - name: platform-tenants
+    description: 租户生命周期（总览、详情、启停、套餐与权益）
+  - name: platform-audit
+    description: 平台审计日志（只含 tenant_id=0 的平台通道动作）
+  - name: platform-maintenance
+    description: 平台运维动作（手动触发到期清扫）
+
+paths:
+  /api/v1/platform/auth/login:
+    post:
+      tags: [platform-auth]
+      summary: 平台运营登录（不需要租户编码）
+      description: |
+        校验顺序：账号存在（tenant_id=0 且 user_type=PLATFORM）→ 账号 status=1 → BCrypt 密码 →
+        platform_subjects 存在 → status=ACTIVE → valid_from ≤ 今天 ≤ valid_until。
+        账号不存在与密码错误返回同一句「平台账号或密码不正确」，不区分。
+        租户账号（tenant_id≠0）走这里必然 401——身份来源不混用。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, example: platform }
+                password: { type: string, example: Kangyang@123 }
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PlatformLoginResult'
+        '400':
+          description: 账号或密码为空（40001）
+        '401':
+          description: 平台账号或密码不正确 / 不是平台账号（40100）
+        '403':
+          description: 平台账号被禁用（40300） / 无平台主体授权（40300） / 主体授权停用、未生效、已过期（40300）
+        '429':
+          description: |
+            登录被临时锁定（42900，v5.5）：同一平台用户名 5 分钟内失败 5 次、或同一来源 IP 5 分钟内失败 40 次，锁 5 分钟。
+            平台通道与租户通道共用同一套限流器，但键前缀不同（平台用 `P`）：撞租户账号锁不到平台账号，反之亦然。
+            判锁在校验密码之前；成功登录即清零；话术不透露还剩几次。
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 300 }
+              description: 还有多少秒可再试，与 body 的 `data.retryAfterSeconds` 同值
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PlatformLoginLocked'
+
+  /api/v1/platform/auth/login-locks:
+    get:
+      tags: [platform-auth]
+      summary: 登录锁定台账（只读，当前实例内存快照）
+      description: |
+        v5.6：把 v5.5 的失败计数搬上屏幕。返回**这个实例**内存里正在生效的锁定：
+        账号维度（`dimension=ACCOUNT`，`tenantCode` 为 `P` 表示平台通道）+ 来源维度（`dimension=IP`）。
+
+        三条硬约束：
+        ① **只读**——不清理过期条目、不重置窗口、不动失败计数（观测不许改变被观测对象）；
+        ② **只列锁定中的桶**，「错了几次还没到阈值」的不列（那是风声，不是事故）；
+        ③ **IP 打码**——IPv4 只留前两段（`127.0.*.*`），其他形态截断加 `***`，响应里不出现完整地址。
+
+        多实例部署时每实例各给一份（各自进程内存），**数字不同是正常的**，不做跨实例聚合。
+        阈值回显（`accountMaxFailures` / `ipMaxFailures` / `windowSeconds` / `lockSeconds`）让运营不必去翻配置。
+        平台登录**不受来源锁定限制**（见 `isPlatform`），否则撞库者与运营同出口时，运营会被锁在门外、看不了这一页。
+        本端点**不写审计**：运营在事故中会高频刷新，写审计等于给审计表灌水，而这个动作不改变任何东西。
+      responses:
+        '200':
+          description: 快照（locks 按剩余锁定秒数降序，剩余时间长的在前）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginLockSnapshot'
+        '401':
+          description: 未带 token / token 已过期（40100）
+        '403':
+          description: 租户 token 打平台端点（40300，通道互斥）
+
+  /api/v1/platform/auth/lock-events:
+    get:
+      tags: [platform-auth]
+      summary: 跨实例锁定汇总（只读，近 N 分钟，来自审计表）
+      description: |
+        v5.8：`/auth/login-locks` 只看得到**本进程**内存，双实例各看各的、重启归零。审计表是双实例唯一共享的事实源
+        （v5.7 起每次锁定写一行 `auth.login.lock`，`tenant_id` 固定 0），本端点把近 N 分钟的事件按
+        **实例 / 维度 / 租户**数一遍，外加最近若干条平铺明细——一屏答完「是不是有人在打、哪台机器锁的、打的是谁」。
+
+        四条口径：
+        ① **只读**——不写审计、不改任何表（事故里运营会反复刷新，观测不许变成写放大）；
+        ② **没有实例就当没标**——v5.7 之前的行没有 `instance` 字段，一律归 `(未标注)`，不按时间反推；
+        ③ **参数越界夹回显**——`minutes` 夹到 1..1440（预设档）、`limit` 夹到 1..100，响应回 `minutes`/`limit` 的生效值（不报 400）；
+        ④ **JSON null 归一化**——明细里平台通道的 `tenantCode` 给真正的 `null`（不是字符串 `'null'`），租户分布里显示为 `(平台通道)`。
+
+        明细按 `id` 倒序；三个分布的 `count` 之和都等于 `total`（同一份 where 条件，不会漏行）。
+
+        v5.9 加三个**等值筛选**（`instance` / `dimension` / `tenantCode`）：
+        - 筛选与三个分布共用同一份 where，所以筛选后「三个分布的 count 之和 == 筛选后的 total」仍然成立；
+        - 另给 `facets`（分面）：**永远按未筛选口径**再算一遍三个维度，否则选中一个实例之后别的实例就从下拉里消失了；
+        - 传标签值本身也能筛（`(未标注)` 只看 v5.7 之前的行、`(平台通道)` 只看平台登录通道），不需要另一套语义；
+        - `filters` 回显生效中的筛选（未传为 `null`），前端据此显示「筛选：无（显示全部）」。
+
+        v5.11 支持**自定义起止区间**（`from` / `to`）：
+        - 给了 `from` 就以「起止时刻」为准，`minutes` 退为跨度回显（`minutes = max(跨度, 1)`，`custom=true`）；
+        - `to` 缺省＝现在、晚于现在则夹到现在；只给 `to` 不给 `from` 一律 400（否则区间没有左边界，等于全表）；
+        - 时间格式认 `2026-12-27T07:00:00` / `2026-12-27T07:00` / `2026-12-27 07:00:00` / `2026-12-27 07:00` 四种，都不是则 400；
+        - 跨度上限 **7 天（10080 分钟）**：v5.12 从 24 小时放宽——「按周对账」整周正好 10079 分钟，卡 1440 会把唯一的业务用法挡在门外；超过 7 天仍 400（要翻更早的历史去审计日志页按日期查）；
+        - 上界按「`to` + 1 秒」查：`created_at` 是 `datetime(3)`，秒截断会漏掉本秒内刚写的行。
+
+        v5.14 明细**分页**（`offset`）：
+        - `offset` 是明细区的起始偏移（前端「下一页」＝`offset + limit`），**不参与** `total` / 三个分布 / `facets` 的计算——分页只切明细，数字仍是整个窗口的；
+        - 负数当 0 并回显生效值；`offset` 超过 `total` 不报 400，回空 `events` + `hasMore=false`（手改 URL 越界时页面空着，不会假装有数据）；
+        - 响应新增 `offset` 与 `hasMore`（`hasMore = offset + 本页条数 < total`），前端据此禁用/启用「下一页」。
+      parameters:
+        - name: minutes
+          in: query
+          required: false
+          schema: { type: integer, default: 60, minimum: 1, maximum: 1440 }
+          description: 统计窗口（分钟）。越界夹到 1..1440，回显生效值；给了 `from` 时按 from→to 的实际跨度回显
+        - name: from
+          in: query
+          required: false
+          schema: { type: string }
+          description: v5.11 可选，自定义区间起点（含）。给了它就按起止时刻查，忽略 minutes 口径
+        - name: to
+          in: query
+          required: false
+          schema: { type: string }
+          description: v5.11 可选，自定义区间终点（含）。缺省＝现在；晚于现在夹到现在；必须晚于 from
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+          description: 明细条数。越界夹到 1..100，回显生效值
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, default: 0, minimum: 0 }
+          description: v5.14 明细起始偏移（分页）。负数当 0 并回显；超过 total 回空 events + hasMore=false，不报 400
+        - name: instance
+          in: query
+          required: false
+          schema: { type: string }
+          description: 可选，实例名等值筛选。传 `(未标注)` 可只看 v5.7 之前（没有实例字段）的行
+        - name: dimension
+          in: query
+          required: false
+          schema: { type: string }
+          description: 可选，维度等值筛选（`ACCOUNT` / `IP`）。传不存在的值不报 400，回 `total=0`
+        - name: tenantCode
+          in: query
+          required: false
+          schema: { type: string }
+          description: 可选，租户编码等值筛选。传 `(平台通道)` 可只看平台登录通道
+      responses:
+        '200':
+          description: 汇总（total + 三个分布 + 最近 limit 条明细）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LockEventSummary'
+        '401':
+          description: 未带 token / token 已过期（40100）
+        '403':
+          description: 租户 token 打平台端点（40300，通道互斥）
+
+  /api/v1/platform/auth/lock-events/export:
+    get:
+      tags: [platform-auth]
+      summary: 锁定事件导出 CSV / 按实例拆包 ZIP（与汇总同一份筛选）
+      description: |
+        v5.9：把汇总这一屏导出成一份能直接交出去的表——一行一条锁定事件，10 列。
+
+        五条口径：
+        ① **与汇总同一份 where**（同一窗口 + 同一筛选），所以 CSV 数据行数 == 同窗口汇总的 `total`（未截断时）；
+        ② **带 UTF-8 BOM**，Excel 双击不乱码；表头逐字 `ID,时间,实例,维度,租户,用户名,IP,失败次数,锁定秒数,原因`；
+        ③ **尾注写明筛选与截断**（`# 筛选：…` / `# 匹配共 N 条，按 id 倒序导出前 M 条`），单次最多 2000 条，超量时写「已截断」；
+        ④ **写审计**（`platform.lock.export`、`module_code=platform`、`resource_type=login_lock`、`result=SUCCESS`）：
+           导出是把安全证据交出去的动作，谁导走过要被追溯——这与 `/auth/lock-events` 的「只读」不同，别混；
+        ⑤ 文件名 `platform-lock-events-<minutes>m[-filtered].csv`，响应头带 `X-Report-Rows`（含表头与尾注的总行数）。
+
+        v5.11：接受自定义起止（`from` / `to`，语义同 `/auth/lock-events`），此时文件名改为
+        `platform-lock-events-custom-<起:yyyyMMddHHmm>-<止:yyyyMMddHHmm>[-filtered].csv`，尾注写「自定义区间按「起止时刻」查」。
+
+        v5.12：自定义区间上限从 24 小时放宽到 **7 天（10080 分钟）**（按周对账整周 = 10079 分钟）；
+        预设档 `minutes` 仍夹到 1..1440，超 7 天仍 400。尾注同步写清「预设档 24 小时、自定义 7 天」。
+
+        v5.13：加 `splitBy=instance` 走「按实例拆包」分支——同一份 where、同一批行，按「实例」分桶，
+        回 `application/zip`：包内 `00-index.csv`（`序号,实例,条数,文件` + 尾注写筛选与总数）+
+        每个实例一份 CSV（同 10 列、同尾注，另加一行「# 本文件：实例「X」（N 条）」），
+        文件名 `platform-lock-events-<窗口>[-filtered]-split.zip`。三条硬口径：
+        ① **总量不变**：拆包仍是同一批行，共用 2000 条上限（不是「拆了就多导」）；
+        ② `splitBy` **只认 `instance`**，给别的值一律 400（`splitBy 只支持 instance（收到 …）`），不静默当「不拆」；
+        ③ 仍只写 **1 行** `platform.lock.export` 审计；压缩包名内的实例标签做文件名安全化（`(未标注)` → `unlabeled`）。
+      parameters:
+        - name: minutes
+          in: query
+          required: false
+          schema: { type: integer, default: 60, minimum: 1, maximum: 1440 }
+          description: 统计窗口（分钟）。越界夹到 1..1440；给了 `from` 时按实际跨度
+        - name: from
+          in: query
+          required: false
+          schema: { type: string }
+          description: v5.11 可选，自定义区间起点（含）；给了它就按起止时刻查
+        - name: to
+          in: query
+          required: false
+          schema: { type: string }
+          description: v5.11 可选，自定义区间终点（含）；缺省＝现在，必须晚于 from
+        - name: instance
+          in: query
+          required: false
+          schema: { type: string }
+          description: 可选，实例名等值筛选
+        - name: dimension
+          in: query
+          required: false
+          schema: { type: string }
+          description: 可选，维度等值筛选（`ACCOUNT` / `IP`）
+        - name: tenantCode
+          in: query
+          required: false
+          schema: { type: string }
+          description: 可选，租户编码等值筛选
+        - name: splitBy
+          in: query
+          required: false
+          schema: { type: string, enum: [instance] }
+          description: v5.13 可选；只接受 `instance`（按实例拆成多份 CSV 再压成 zip）。给别的值一律 400
+      responses:
+        '200':
+          description: 默认 text/csv; charset=UTF-8（带 BOM）；`splitBy=instance` 时为 application/zip
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: '`attachment; filename="platform-lock-events-60m.csv"`（有筛选时加 `-filtered`；自定义区间为 `platform-lock-events-custom-<起><止>[-filtered].csv`）；拆包为同前缀 + `-split.zip`'
+            X-Report-Rows:
+              schema: { type: integer }
+              description: CSV 行数（含表头与尾注）；拆包分支不返回此头
+            X-Export-Files:
+              schema: { type: integer }
+              description: v5.13 拆包分支专用：包内文件数 = 实例文件数 + 1（00-index.csv）
+            X-Export-Rows:
+              schema: { type: integer }
+              description: v5.13 拆包分支专用：数据行数（不含表头与注释），等于 00-index.csv 各行条数之和
+          content:
+            text/csv:
+              schema:
+                type: string
+                description: 表头 + 数据行 + 4 条尾注
+            application/zip:
+              schema:
+                type: string
+                format: binary
+                description: v5.13 拆包：`00-index.csv` + `<序号>-<实例>.csv`（每份同 10 列与尾注）
+        '401':
+          description: 未带 token / token 已过期（40100）
+        '403':
+          description: 租户 token 打平台端点（40300，通道互斥）
+
+  /api/v1/platform/auth/refresh:
+    post:
+      tags: [platform-auth]
+      summary: 平台续期（用当前有效 Bearer 换新 token）
+      description: |
+        读取请求头 `Authorization: Bearer <token>`，验签 → 通道必须是平台 → 主体仍可用后重签。
+        重查的是 `platform_subjects.subject_type`，不是从旧 token 抄。
+        不建 refresh 表、不做过期容忍：被吊销/主体撤销/账号禁用一律 401，前端收到后应清 token 并跳登录。
+        平台续期只接平台 token，租户 token 打这里 403（通道互斥）。
+      responses:
+        '200':
+          description: 续期成功（与登录同结构，前端可直接覆盖 token）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RefreshTokenResult'
+        '401':
+          description: 未带 token / token 已过期 / token 已被吊销 / 主体已撤销或账号已禁用（40100）
+        '403':
+          description: 租户 token 打平台续期（40300，通道互斥）
+
+  /api/v1/platform/plans:
+    get:
+      tags: [platform-tenants]
+      summary: 套餐目录（开通表单下拉数据源）
+      description: |
+        只返回 `plans.status=1` 且未软删的套餐，附带 `plan_features` 的功能数与功能名称。
+        运营要一眼看出两档差在哪，因此不用前端写死功能清单。
+        套餐编码当前为 BASIC（基础版，4 项）与 PRO（专业版，8 项）；价格为 0（POC 不收费）。
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/PlanVO'
+        '401':
+          description: 无 token / token 失效（40100）
+        '403':
+          description: 租户 token 打平台接口（40300）
+
+  /api/v1/platform/features:
+    get:
+      tags: [platform-tenants]
+      summary: 功能目录（权益覆盖表单的功能下拉数据源）
+      description: |
+        返回 `feature_catalog`（`status=1` 且未软删）的全部功能，字段 `code / name / category`。
+        与套餐目录分开：套餐是「整档」（BASIC/PRO 各含若干项），这里是「单项」——
+        运营要给某家机构临时多开一项或关掉一项时，选的是这里的功能码。
+        功能码与权限点 code 同名（POC 取舍），因此覆盖列表里看到的 code 与 403 话术里的一致。
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/FeatureVO'
+        '401':
+          description: 无 token / token 失效（40100）
+        '403':
+          description: 租户 token 打平台接口（40300）
+
+  /api/v1/platform/tenants:
+    get:
+      tags: [platform-tenants]
+      summary: 租户列表
+      description: |
+        `tenants` 是平台表（无 tenant_id 列），查询不走租户行级过滤；访问控制只靠通道。
+        `status` 在 SQL 层已 `cast(status as signed)` 转整数——tinyint(1) 直读会被 Connector/J 映射成
+        布尔，导致 0/2 变成 false/true。
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 20 }
+        - name: keyword
+          in: query
+          description: 匹配 code / name（模糊）
+          schema: { type: string }
+        - name: status
+          in: query
+          description: 0 停用 / 1 正常 / 2 过期；不传为全部
+          schema: { type: integer, enum: [0, 1, 2] }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageOfTenant'
+        '401':
+          description: 无 token / token 失效（40100）
+        '403':
+          description: 租户 token 打平台接口（40300）
+
+    post:
+      tags: [platform-tenants]
+      summary: 开通租户（一次事务建租户 + 顶层组织 + 管理员角色与权限点 + 管理员账号 + 套餐订阅）
+      description: |
+        走「能登录、能干活」的最小完整集，不做半成品：只建租户不给权限点，新管理员登录进去全是 403；
+        只建租户不开套餐，所有需要功能码的接口都是 40301（套餐未包含）。
+
+        事务步骤（任何一步失败整体回滚）：
+        1. `tenants` 行（status=1、code 活跃唯一、expire_at 可空）
+        2. `organizations` 顶层节点（parent_id=NULL、level=0、type 跟 tenant.type 走 ORG/GROUP、
+           path 先占位 `/` 再回写成 `/{orgId}/`）
+        3. `roles` 的 ORG_ADMIN（data_scope_type 沿用 DEMO 现有口径 SELF）
+        4. `role_permissions` 授 7 个管理面权限点（按 code 查，目录不齐就整体失败并报缺几个）
+        5. `users` 管理员账号（默认 username=admin、real_name=机构管理员、user_type=STAFF、status=1）
+        6. `user_roles` 绑定（org_id=0 = 该租户全局语境）
+        7. `tenant_subscriptions`（plan_id 按 planCode 查、status=ACTIVE、start_at=now、end_at=expire_at、auto_renew=1）
+
+        密码：传了 `adminPassword` 就用传的（8–64 位）；不传生成 12 位随机（字符集去掉了 0/O/1/l/I）。
+        两种情况下都只在**本次响应**里返回 `initialPassword` 明文一次，库里只存 BCrypt 哈希。
+        边界：`expireAt` 只给日期按当天 23:59:59 算；不能早于当前时间。
+        `planCode` 不传按 PRO；传了不存在的编码 → 400，并在话术里给出当前可选套餐编码。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantCreatePayload'
+      responses:
+        '200':
+          description: 开通成功，返回租户 + 组织 + 角色 + 管理员（含一次性明文密码）+ 订阅
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TenantCreateResult'
+        '400':
+          description: 编码格式/名称过长/type 非 GROUP|ORG/expireAt 格式或早于当前/adminPassword 不足 8 位/套餐编码不存在（40001）
+        '409':
+          description: 租户编码已存在（40901，重复提交语义；code 是活跃唯一键）
+        '403':
+          description: 租户 token 打平台接口（40300）
+
+  /api/v1/platform/tenants/{id}:
+    get:
+      tags: [platform-tenants]
+      summary: 租户详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TenantVO'
+        '404':
+          description: 租户不存在或已软删（40400）
+
+  /api/v1/platform/tenants/{id}/status:
+    patch:
+      tags: [platform-tenants]
+      summary: 启停租户 / 标记过期
+      description: |
+        直接改 `tenants.status`。生效点是租户侧登录（`AuthService#login`）：
+        - status=0 → 403「该租户已停用，请联系平台运营」
+        - status=2 或 `expire_at` 已过 → 403「该租户服务已到期，请联系平台运营续约」
+        已签发 token 的处理（v3.4）：status=0|2 会把 `tenants.token_version` +1，该租户已签发 token **立即 401**
+        （「登录状态已失效」），不再等 2 小时自然过期；status=1 只清版本缓存（不 +1），原会话可继续。
+        `remark` 传了就覆盖，不传保留原值。返回体带 `previousStatus`，便于前端提示「从什么改成什么」。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: integer, enum: [0, 1, 2], description: 0 停用 / 1 正常 / 2 过期 }
+                remark: { type: string, description: 运营备注，落 tenants.remark }
+      responses:
+        '200':
+          description: 变更成功，返回变更后的租户 + previousStatus
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/TenantVO'
+                          - type: object
+                            properties:
+                              previousStatus: { type: integer, description: 变更前状态 }
+        '400':
+          description: status 不是 0/1/2（40001）
+        '404':
+          description: 租户不存在（40400）
+
+  /api/v1/platform/tenants/{id}/revoke-tokens:
+    post:
+      tags: [platform-tenants]
+      summary: 手动吊销租户已签发 token（v3.4）
+      description: |
+        不改租户状态，只把 `tenants.token_version` +1：该租户所有已签发 token **下一个请求即 401**。
+        用途是「交接/怀疑泄露/离职清场」这类**不改状态但要清场**的场景；要停服务请用 `PATCH /status`（那里也会 bump）。
+        审计动作 `platform.tenant.revoke_tokens`（固定 `tenant_id=0`）。租户不存在或已软删 404，不隐式创建。
+        前端收到自己接下来的 401 会尝试续期，但续期同样 401（版本不匹配），最终清 token 跳登录。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 吊销成功（`tokenVersion` 为 bump 后的新版本）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RevokeTokensResult'
+        '404':
+          description: 租户不存在或已软删（40400）
+
+  /api/v1/platform/tenants/{id}/subscription:
+    put:
+      tags: [platform-tenants]
+      summary: 换套餐 / 续约（原地改订阅，不关旧开新）
+      description: |
+        只改 `tenant_subscriptions` 那一行，不动 `tenants.status`。两个字段至少给一个：
+
+        - `planCode`：换档。原地 `update plan_id`（不是「关旧开新」）——库层 `uniq_sub_active` 只允许同一租户一条
+          ACTIVE/GRACE 订阅，关旧开新会在同一事务里出现「先是零条」的窗口，也会把「什么时候换的档」打散到多条记录。
+          变更时间落 `updated_at`；要完整换档历史以后单开 `subscription_change_log` 更干净。
+          不传 `planCode` 表示不换档；传了不存在的编码 → 400 并列出当前可选编码。
+        - `extendTo`：续约。必须**晚于**当前 `end_at`（不缩短）；顺手 `update end_at`。
+          当前订阅未设到期日（长期有效）→ 400「无需续约」。缩短到期日请用 `PATCH status=2`（语义清楚，不会被误当成反向续约）。
+
+        **续约同时写 `tenants.expire_at`**：租户侧登录读的是 tenants 的到期日，只延长订阅会出现
+        「订阅续了但登录仍报『该租户服务已到期』」。
+        权限：换档即刻影响权益——权益快照按 tenant 缓存，本接口写成功后「立即 + afterCommit」双失效，
+        所以**下一个请求即按新套餐判定**（不走 TTL 等待）。
+        返回：变更后的租户 + `subscription` 块 + `previousPlanCode`，前端据此提示「BASIC → PRO」。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                planCode:
+                  type: string
+                  nullable: true
+                  description: 目标套餐编码；不传表示不换档
+                  example: PRO
+                extendTo:
+                  type: string
+                  nullable: true
+                  description: 续约到期日，yyyy-MM-dd（按当天 23:59:59）或 yyyy-MM-dd HH:mm:ss；必须晚于当前 end_at
+                  example: '2027-12-31'
+      responses:
+        '200':
+          description: 变更成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/SubscriptionUpdateResult'
+        '400':
+          description: |
+            planCode 与 extendTo 都没给；extendTo 格式非法；套餐不存在或已停用；该租户没有有效订阅；
+            extendTo 不晚于当前到期日；当前订阅未设到期日（长期有效）（40001）
+        '404':
+          description: 租户不存在（40400）
+
+  /api/v1/platform/tenants/{id}/entitlements:
+    get:
+      tags: [platform-tenants]
+      summary: 权益快照（套餐功能 ∪ 授予项 − 收敛项）
+      description: |
+        与拦截器判定用的是同一个 `EntitlementService#featuresOf`（同一条缓存条目），不另算一套，
+        免得「页面显示 5 项、实际只放行 4 项」。
+        返回套餐信息 + 当前生效的功能清单（带中文名）+ 覆盖明细（含 `active` 标记）。
+        前端一律读这个快照，不在前端自己算权益。
+        **缓存（v3.2）**：快照按 tenant 缓存，TTL 60 秒且与订阅 `end_at`/`grace_until` 对齐；
+        通过平台接口做的变更（换档/续约/覆盖增删改）会立即失效，本接口立刻反映新值；
+        直接 SQL 改库则要等 TTL 到期——那是运维手段，不是运营手段。
+        **缓存观测（v5.4）**：响应里的 `cache` 块给出「本实例此刻三处缓存的条目状态 + 库里四个 scope 的代际号」，
+        用于排查「为什么这台实例还在放旧权限」。样本在取快照之前采，只读、无副作用。
+        多实例部署时各实例的 `cache` 可以不同（各自进程内存），这正是要看它的原因。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TenantEntitlements'
+        '404':
+          description: 租户不存在（40400）
+
+  /api/v1/platform/tenants/{id}/plan-impact:
+    get:
+      tags: [platform-tenants]
+      summary: 换档影响预演（只读）：换成 X 档会掉哪些功能、谁的授权行落在那上面
+      description: |
+        v5.1。「降档前先看清代价」——只算不做：点多少次都不会改任何数据，也不碰任何授权行。
+        与 `PUT /tenants/{id}/subscription` 换档时算的是**同一段逻辑**（`PlatformTenantService#planImpact`），
+        所以不会出现「预演说掉 4 个、真换完提示掉 3 个」这种两套账。
+        功能集走 `EntitlementService#featuresWithPlan`（假设换档、叠加该租户现有 overrides），与拦截器同一口径，
+        前端不自己算权益。
+        `direction`：DOWNGRADE（只掉不增）/ UPGRADE（只增不掉）/ MIXED（既掉又增）/ SAME（功能集完全一致）。
+        `affectedGrants` ＝ 持有「会失效功能」对应权限点的 `user_roles` 行（只算账号 status=1、未软删），
+        每行带 `state`（按 `effective_from`/`effective_to` 与「现在」判定：ACTIVE / FUTURE / EXPIRED）。
+        **授权行一条都不改**：生效期、来源、语境全部保留；掉的是「功能可用性」，不是「授权」。
+        平台通道（不加 `@RequiresPerm`），审计 `platform.tenant.plan-impact`（`resource_id` = 租户 id）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: planCode
+          in: query
+          required: true
+          description: 目标套餐编码（大写，如 BASIC / PRO）
+          schema: { type: string, example: BASIC }
+      responses:
+        '200':
+          description: OK（只读结果）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PlanImpact'
+        '400':
+          description: |
+            planCode 为空（40001「planCode 不能为空」）；
+            套餐不存在或已停用（40001，给出可选列表）；
+            该租户没有 ACTIVE/GRACE 订阅（40001「请先补订阅或重新开通」）
+        '401': { description: 无 token / token 失效 }
+        '403': { description: 租户 token 打平台接口（通道互斥） }
+        '404':
+          description: 租户不存在（40400）
+
+  /api/v1/platform/tenants/{id}/overrides:
+    post:
+      tags: [platform-tenants]
+      summary: 新增/修改一条权益覆盖（多给一项 / 关掉一项）
+      description: |
+        只在套餐之上做**增量或收敛**，不替代整档：`enabled=true` 授予一项（套餐里没有也能加进来），
+        `enabled=false` 收敛一项（把套餐里的功能关掉）。
+        同一功能只留一条未软删记录（库层 `uniq_override_active(tenant_id, active_feature_code)`）：
+        重复提交同一 `featureCode` 即**原地 update**，不是插新行。
+        `expireAt` 可空（长期），给了就必须不早于当前时间；过期后 `featuresOf` 逐条跳过（等于自动失效）。
+        `featureCode` 必须在 `feature_catalog`（status=1）里，否则 400。
+        返回体是整个权益快照（与 GET entitlements 同形），前端直接替换，不自己推算。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [featureCode]
+              properties:
+                featureCode: { type: string, example: data.care.manage, description: 功能码（与权限点 code 同名） }
+                enabled:
+                  type: boolean
+                  default: true
+                  description: true 额外授予 / false 显式收敛（关掉套餐里的一项）
+                expireAt:
+                  type: string
+                  nullable: true
+                  description: 覆盖到期，yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss；空 = 长期有效；不能早于当前时间
+                  example: '2027-01-31'
+                reason: { type: string, maxLength: 255, nullable: true, description: 原因，如「试用期临时开通」 }
+      responses:
+        '200':
+          description: 已保存，返回最新权益快照
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TenantEntitlements'
+        '400':
+          description: featureCode 缺失或不在功能目录；expireAt 格式非法或早于当前时间（40001）
+        '404':
+          description: 租户不存在（40400）
+
+  /api/v1/platform/tenants/{id}/overrides/{overrideId}:
+    delete:
+      tags: [platform-tenants]
+      summary: 撤销一条权益覆盖（软删）
+      description: |
+        软删（`deleted_at` 置值），历史保留可查。撤销后该功能回到「套餐本身的状态」：
+        套餐里有就放行，没有就挡住——不是回落到「另一套」。
+        记录不存在、或不属于该租户 → 一律 404（不泄露「这条记录存在但归别人」）。
+        返回最新权益快照，并带 `deletedId` 回显。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: overrideId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 已撤销，返回最新权益快照
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TenantEntitlements'
+        '404':
+          description: 覆盖记录不存在或已撤销 / 不属于该租户（40400）
+
+  /api/v1/platform/audit-logs:
+    get:
+      tags: [platform-audit]
+      summary: 平台审计日志（分页，只查平台通道动作）
+      description: |
+        固定 `where tenant_id = 0`：只返回平台运营动作（开通、启停、换档、覆盖、清扫、本查询自身），
+        租户业务动作（派单、完成任务等，`tenant_id>0`）不在这里出现。
+        `action` 模糊匹配（大小写不敏感的子串），`result` 精确匹配（SUCCESS / FAIL），
+        `from`/`to` 按天（yyyy-MM-dd，`to` 当天包含），区间内按 `id desc` 返回。
+        本接口自身也会写一条 `platform.audit.list` 审计——查审计也算运营动作，留痕。
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 1, minimum: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20, minimum: 1, maximum: 200 }
+        - name: action
+          in: query
+          schema: { type: string }
+          description: 动作模糊匹配，如 maintenance.sweep / platform.tenant
+        - name: result
+          in: query
+          schema: { type: string, enum: [SUCCESS, FAIL] }
+        - name: from
+          in: query
+          schema: { type: string, example: '2026-12-01' }
+          description: 起始日（含），yyyy-MM-dd
+        - name: to
+          in: query
+          schema: { type: string, example: '2026-12-26' }
+          description: 结束日（含），yyyy-MM-dd
+        - name: targetDead
+          in: query
+          schema: { type: boolean, default: false }
+          description: |
+            true = 只看对象机构已失效（已停用 / 已过期 / 已删除 / 已不存在）的记录（v4.7）。
+            只作用于带 `resource_id` 的租户类动作行。
+      responses:
+        '200':
+          description: OK（每行可能带 `target`，见 AuditLogRow）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PageOfAuditLog'
+        '400':
+          description: 日期格式非法（40001）
+
+  /api/v1/platform/audit-logs/export:
+    get:
+      tags: [platform-audit]
+      summary: 导出平台审计 CSV（与列表同一份筛选）
+      description: |
+        v4.8：把审计台的当前筛选结果导成一份 CSV（UTF-8 带 BOM，Excel 双击可开），给同事或留档。
+        与 `GET /audit-logs` 共用同一份筛选条件（`auditCond`），**行数口径一致**——不会出现「页面 96 条、导出 120 条」。
+        与列表的差别只有三处：不分页、按 `id desc` 取前 2000 条、返回文件而不是 ApiResult。
+        超过 2000 条时文件末尾的 `#` 注释写明「已截断，请缩窄日期区间」，不静默截断。
+
+        列（12 列）：ID、时间、动作、结果、操作人、对象机构ID、对象机构编码、对象机构名称、对象状态、IP、链路号、模块。
+        末尾固定 4 行 `#` 注释：筛选条件、匹配总数与导出条数、状态五档说明、旧记录无对象 id 的缺口说明。
+
+        本接口写审计 `platform.audit.export`（`resource_type=audit_log`，不带对象 id）——把审计台数据导走本身就是要被追溯的动作。
+      parameters:
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: result
+          in: query
+          schema: { type: string, enum: [SUCCESS, FAIL] }
+        - name: from
+          in: query
+          schema: { type: string, example: '2026-12-01' }
+          description: 起始日（含），yyyy-MM-dd
+        - name: to
+          in: query
+          schema: { type: string, example: '2026-12-26' }
+          description: 结束日（含），yyyy-MM-dd
+        - name: targetDead
+          in: query
+          schema: { type: boolean, default: false }
+          description: true = 只导对象机构已失效的记录（状态列必为 DISABLED / EXPIRED / DELETED / MISSING）
+      responses:
+        '200':
+          description: CSV 文件（text/csv; charset=UTF-8，首字符 BOM；上限 2000 行）
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="platform-audit-<from|start>-<to|now>[-dead].csv"'
+            X-Report-Rows:
+              schema: { type: string }
+              description: 文件行数（含表头与末尾 4 行 `#` 注释），与其它报表导出口径一致
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '400':
+          description: 日期格式非法（40001，与列表同一套校验）
+        '403':
+          description: 租户 token（40300 租户账号不能访问平台接口）
+        '401':
+          description: 缺 token 或 token 失效
+
+  /api/v1/platform/audit-logs/dead-summary:
+    get:
+      tags: [platform-audit]
+      summary: 死语境汇总（哪些已失效机构还留着操作记录）
+      description: |
+        平台审计的辅助视图（v4.7）：扫 `tenant_id=0` 里带对象 id 的租户类动作，按机构分组统计
+        还剩多少条记录指向**当前已失效**的机构（停用 / 过期 / 删除 / 已不存在）。
+        本接口**不写审计**：它是翻页时的辅助汇总，写进去会把真正要追溯的动作挤出第一页。
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 30, minimum: 1, maximum: 200 }
+          description: 最多列出多少家机构（按最近一次操作时间倒序）
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AuditDeadSummary'
+
+  /api/v1/platform/maintenance/sweep-subscriptions:
+    post:
+      tags: [platform-maintenance]
+      summary: 手动触发订阅到期清扫（与定时 Job 同一段代码）
+      description: |
+        幂等：没有可迁移的订阅时返回 `changed=false`，计数全 0，不报错。
+        事务内完成全部迁移，租户已失效的权益缓存在事务提交后失效。
+        返回 `tenantIds` 便于按需逐个排查；`changed` 的判定是「任一段迁移条数>0」。
+        审计动作 `platform.maintenance.sweep`。
+      responses:
+        '200':
+          description: 清扫完成
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/SweepReport'
+
+components:
+  schemas:
+    ApiResult:
+      type: object
+      properties:
+        code: { type: integer, example: 0 }
+        message: { type: string, example: ok }
+        data: { }
+
+    PlatformLoginLocked:
+      type: object
+      description: 429 时 body 里的 data（v5.5 登录限流，平台通道）
+      properties:
+        retryAfterSeconds: { type: integer, example: 300 }
+    LoginLockItem:
+      type: object
+      description: 一条锁定记录（v5.6 登录锁定台账）
+      required: [dimension, failures, lockLeftSeconds]
+      properties:
+        dimension:
+          type: string
+          enum: [ACCOUNT, IP]
+          description: 账号维度或来源维度
+        tenantCode:
+          type: string
+          nullable: true
+          example: DEMO
+          description: 账号维度的租户编码（大写）；`P` 表示平台通道；来源维度为 null
+        username:
+          type: string
+          nullable: true
+          example: zhangsan
+          description: 账号维度的用户名（小写，键里的原样）；来源维度为 null
+        ipMasked:
+          type: string
+          nullable: true
+          example: 127.0.*.*
+          description: 来源维度打码后的地址；账号维度为 null。IPv4 只留前两段，其他形态截断加 ***，认不出是「未知来源」
+        failures:
+          type: integer
+          example: 5
+          description: 当前窗口内失败次数（锁定时一般等于对应阈值）
+        lockLeftSeconds:
+          type: integer
+          example: 286
+          description: 剩余锁定秒数（服务端向上取整，最小 1）
+
+    LoginLockSnapshot:
+      type: object
+      description: 阈值回显 + 计数表规模 + 锁定清单（v5.6）。只读，每实例各一份；v5.7 起多一个 droppedAudits
+      required: [enabled, accountMaxFailures, ipMaxFailures, windowSeconds, lockSeconds, entries, lockedAccounts, lockedIps, locks, droppedAudits]
+      properties:
+        enabled: { type: boolean, example: true, description: 登录限流开关（false 时不会产生任何锁定） }
+        accountMaxFailures: { type: integer, example: 5, description: 账号维度阈值 }
+        ipMaxFailures: { type: integer, example: 40, description: 来源维度阈值 }
+        windowSeconds: { type: integer, example: 300, description: 统计窗口秒数 }
+        lockSeconds: { type: integer, example: 300, description: 锁定时长秒数 }
+        entries:
+          type: integer
+          example: 38
+          description: 计数表总条目（含「错了几次还没到阈值」的），所以会大于 locks 长度
+        lockedAccounts: { type: integer, example: 2, description: 正在锁定的账号键数量 }
+        lockedIps: { type: integer, example: 1, description: 正在锁定的来源键数量 }
+        locks:
+          type: array
+          items:
+            $ref: '#/components/schemas/LoginLockItem'
+        droppedAudits:
+          type: integer
+          example: 0
+          description: 本实例因每分钟上限被丢弃的锁定事件审计条数（v5.7）。只增不减，台账页会显示「超频丢弃 N 条」
+
+    LockEventGroup:
+      type: object
+      description: 分布里的一格（v5.8 跨实例锁定汇总）
+      required: [name, count]
+      properties:
+        name:
+          type: string
+          example: 385640@GoldPickaxe
+          description: 名字。实例维度可能是 `(未标注)`；租户维度可能是 `(平台通道)`
+        count: { type: integer, example: 3, description: 这个窗口内落在这一格的事件条数 }
+
+    LockEvent:
+      type: object
+      description: 一条锁定事件明细（v5.8）。后端已把 `after_digest` 拆成平铺字段
+      required: [id, instance, dimension, tenantCode, username, ipMasked, failures, lockSeconds, reason, createdAt]
+      properties:
+        id: { type: integer, example: 23214, description: 审计行 id（倒序，越大越新） }
+        createdAt:
+          type: string
+          example: '2026-12-27 06:43:41'
+          description: 事件时间，`yyyy-MM-dd HH:mm:ss`（不带 T，前端直接截「月-日 时:分」）
+        instance:
+          type: string
+          example: 385640@GoldPickaxe
+          description: 写这一行的实例：配置 `kangyang.instance.id`，未配置时是 `pid@主机名`；v5.7 之前的行是 `(未标注)`
+        dimension: { type: string, nullable: true, enum: [ACCOUNT, IP], description: 锁定维度 }
+        tenantCode:
+          type: string
+          nullable: true
+          example: DEMO
+          description: 租户编码；平台通道为真正的 null
+        username: { type: string, nullable: true, example: lg_v58_123456, description: 账号维度的用户名 }
+        ipMasked: { type: string, nullable: true, example: 127.0.*.*, description: 打码后的来源地址（与台账页同口径） }
+        failures: { type: integer, nullable: true, example: 5, description: 锁定时累计失败次数 }
+        lockSeconds: { type: integer, nullable: true, example: 300, description: 锁定时长秒数 }
+        reason: { type: string, nullable: true, example: 账号不存在, description: 触发锁定的原因（服务端文案） }
+
+    LockEventSummary:
+      type: object
+      description: 近 N 分钟的跨实例汇总（v5.8 / v5.9 加筛选与分面、v5.14 明细分页）。三个分布的 count 之和都等于 total（含筛选后）
+      required: [minutes, limit, offset, from, to, total, hasMore, filters, instances, dimensions, tenants, facets, events]
+      properties:
+        minutes: { type: integer, example: 60, description: 生效的统计窗口（分钟）；预设档夹到 1..1440，自定义区间时为 from→to 的实际跨度（最长 10080 = 7 天） }
+        limit: { type: integer, example: 20, description: 生效的明细条数（已夹到 1..100） }
+        offset: { type: integer, example: 0, description: 'v5.14：生效的明细起始偏移（负数已当 0）；只切 events，不影响 total 与三个分布' }
+        hasMore: { type: boolean, example: false, description: 'v5.14：offset + 本页条数 < total；前端据此启用「下一页」' }
+        from: { type: string, example: '2026-12-27 05:45:34', description: 窗口起点（含） }
+        to: { type: string, example: '2026-12-27 06:45:34', description: 窗口终点（预设档为服务端当前时间；自定义区间为夹到 now 之后的 to） }
+        custom: { type: boolean, example: false, description: 'v5.11：是否自定义起止区间（缺省 false＝「近 N 分钟」口径）' }
+        from: { type: string, example: '2026-12-27 05:45:34', description: 窗口起点（含） }
+        to: { type: string, example: '2026-12-27 06:45:34', description: 窗口终点（服务端当前时间） }
+        total: { type: integer, example: 17, description: 窗口内（并受筛选后的）锁定事件条数 }
+        filters:
+          $ref: '#/components/schemas/LockEventFilter'
+        instances:
+          type: array
+          description: 按实例分布（条数降序，同数按名字升序）
+          items:
+            $ref: '#/components/schemas/LockEventGroup'
+        dimensions:
+          type: array
+          description: 按维度分布（`ACCOUNT` / `IP`）
+          items:
+            $ref: '#/components/schemas/LockEventGroup'
+        tenants:
+          type: array
+          description: 按租户分布（平台通道显示为 `(平台通道)`）
+          items:
+            $ref: '#/components/schemas/LockEventGroup'
+        facets:
+          type: object
+          description: |
+            v5.9 分面：三个下拉的候选，**永远按未筛选口径**算一遍（同窗口）。
+            否则选中一个实例之后，别的实例就从下拉里消失了，用户再也切不回去。
+          required: [instances, dimensions, tenants]
+          properties:
+            instances:
+              type: array
+              items:
+                $ref: '#/components/schemas/LockEventGroup'
+            dimensions:
+              type: array
+              items:
+                $ref: '#/components/schemas/LockEventGroup'
+            tenants:
+              type: array
+              items:
+                $ref: '#/components/schemas/LockEventGroup'
+        events:
+          type: array
+          description: 最近 limit 条明细（按 id 倒序）
+          items:
+            $ref: '#/components/schemas/LockEvent'
+
+    LockEventFilter:
+      type: object
+      description: v5.9：生效中的三个等值筛选（未传为 null）
+      required: [instance, dimension, tenantCode]
+      properties:
+        instance: { type: [string, 'null'], description: 实例名；`null` 表示不筛 }
+        dimension: { type: [string, 'null'], description: 维度（`ACCOUNT` / `IP`）；`null` 表示不筛 }
+        tenantCode: { type: [string, 'null'], description: 租户编码（`(平台通道)` 表示平台登录通道）；`null` 表示不筛 }
+
+    PlatformLoginResult:
+      type: object
+      properties:
+        token:
+          type: string
+          description: JWT，内含 tid=0 与 plt=1
+        expiresInSeconds: { type: integer, example: 7200 }
+        subjectId:
+          type: integer
+          format: int64
+          description: platform_subjects.id（不是 users.id）
+        subjectType:
+          type: string
+          enum: [OPERATOR, AUDITOR, SUPER]
+          description: 主体类型，本轮只会出现 OPERATOR
+        realName: { type: string }
+
+    RefreshTokenResult:
+      type: object
+      description: v3.4 续期结果，结构与登录一致，前端直接覆盖本地 token
+      properties:
+        token:
+          type: string
+          description: 新 JWT（平台通道内含 tid=0 与 plt=1）
+        expiresInSeconds: { type: integer, example: 7200 }
+        subjectId:
+          type: integer
+          format: int64
+          description: platform_subjects.id（续期时重查，不抄旧 token）
+        subjectType:
+          type: string
+          enum: [OPERATOR, AUDITOR, SUPER]
+        realName: { type: string }
+
+    RevokeTokensResult:
+      type: object
+      description: v3.4 手动吊销结果
+      properties:
+        tenantId: { type: integer, format: int64 }
+        tokenVersion:
+          type: integer
+          description: bump 之后的新版本（签发时写进 token 的 tv 必须与它相等）
+        revoked: { type: boolean, example: true }
+
+    TenantVO:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        code: { type: string, description: 租户编码，登录时用 }
+        name: { type: string }
+        shortName: { type: string, nullable: true }
+        type: { type: string, enum: [ORG, GROUP, PLATFORM], description: 机构形态 }
+        status:
+          type: integer
+          enum: [0, 1, 2]
+          description: 0 停用 / 1 正常 / 2 过期（整数，不是布尔）
+        statusText:
+          type: string
+          enum: [停用, 正常, 过期]
+        expireAt:
+          type: string
+          nullable: true
+          description: 服务到期时间（yyyy-MM-dd HH:mm:ss），空 = 未设置
+        remark: { type: string, nullable: true }
+        createdAt: { type: string, nullable: true }
+        updatedAt: { type: string, nullable: true }
+        planCode:
+          type: string
+          nullable: true
+          description: 当前套餐编码（来自 tenant_subscriptions + plans）；未开套餐时为 null
+        planName:
+          type: string
+          nullable: true
+          description: 套餐名称（基础版 / 专业版）
+        subscriptionStatus:
+          type: string
+          nullable: true
+          description: ACTIVE / GRACE；未开套餐时为 null
+        subscriptionEndAt:
+          type: string
+          nullable: true
+          description: 套餐到期（yyyy-MM-dd HH:mm:ss），与 tenants.expire_at 对齐；空 = 长期有效
+
+    PlanVO:
+      type: object
+      properties:
+        code: { type: string, example: PRO }
+        name: { type: string, example: 专业版 }
+        priceMonthly:
+          type: string
+          example: '0.00'
+          description: 月费（DECIMAL 序列化为字符串），POC 全部为 0
+        featureCount: { type: integer, example: 8 }
+        features:
+          type: array
+          description: 该套餐包含的功能（feature_catalog.code 与权限点 code 同名）
+          items:
+            type: object
+            properties:
+              code: { type: string, example: data.care.manage }
+              name: { type: string, example: 照护计划 }
+
+    FeatureVO:
+      type: object
+      properties:
+        code: { type: string, example: data.care.manage }
+        name: { type: string, example: 照护计划 }
+        category: { type: string, example: care, description: 功能分组（core / data 等），仅供分组展示 }
+
+    TenantOverride:
+      type: object
+      properties:
+        id: { type: integer, format: int64, description: 覆盖记录 id（撤销时用） }
+        featureCode: { type: string, example: data.care.manage }
+        featureName: { type: string, example: 照护计划 }
+        enabled:
+          type: boolean
+          description: true 额外授予 / false 显式收敛
+        quota: { type: integer, nullable: true, description: 预留的配额字段，POC 恒为 null }
+        expireAt:
+          type: string
+          nullable: true
+          description: 覆盖到期（yyyy-MM-dd HH:mm:ss），空 = 长期有效
+        active:
+          type: boolean
+          description: 是否仍在生效（false = 已过 expireAt，等价于自动失效，但记录还在）
+        reason: { type: string, nullable: true }
+        createdAt: { type: string, nullable: true }
+
+    TenantEntitlements:
+      type: object
+      description: 权益快照：套餐功能 ∪ 授予项 − 收敛项
+      properties:
+        tenantId: { type: integer, format: int64 }
+        planCode: { type: string, nullable: true, description: 当前套餐编码；无有效订阅时为 null }
+        planName: { type: string, nullable: true }
+        subscriptionStatus: { type: string, nullable: true, description: ACTIVE / GRACE }
+        startAt: { type: string, nullable: true, description: 订阅开始（yyyy-MM-dd HH:mm:ss） }
+        endAt:
+          type: string
+          nullable: true
+          description: 订阅到期（yyyy-MM-dd HH:mm:ss），空 = 长期有效
+        graceUntil:
+          type: string
+          nullable: true
+          description: 宽限到期（yyyy-MM-dd HH:mm:ss）。GRACE 时「还能用到哪天」看这个，不看 endAt；空 = 无宽限
+        featureCount:
+          type: integer
+          example: 5
+          description: 当前实际生效的功能数（已算入覆盖）
+        features:
+          type: array
+          description: 当前生效的功能（已叠加覆盖，顺序为 Set 迭代顺序）
+          items:
+            type: object
+            properties:
+              code: { type: string, example: data.care.manage }
+              name: { type: string, example: 照护计划 }
+        overrides:
+          type: array
+          description: 覆盖明细（含已过期但未撤销的，靠 active 区分）
+          items:
+            $ref: '#/components/schemas/TenantOverride'
+        cache:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/TenantCacheInfo'
+          description: |
+            v5.4 缓存观测（只读）：本实例三处缓存的条目状态 + 库里四个 scope 的代际号。
+            样本在 `snapshot` 之前采集——即「这次请求进到服务端时缓存长什么样」，不是被本请求重算后的样子。
+            只观察不刷新，读它不会改变任何缓存状态。
+
+    TenantCacheInfo:
+      type: object
+      description: v5.4 缓存观测块（只读）。
+      properties:
+        epochs:
+          type: object
+          description: 库里四个 scope 的代际号；perm/entitlement/version 按本租户，platform 走 NO_TENANT=0 的全局行
+          properties:
+            perm: { type: integer, format: int64, example: 450 }
+            entitlement: { type: integer, format: int64, example: 22 }
+            version: { type: integer, format: int64, example: 23 }
+            platform: { type: integer, format: int64, example: 0 }
+        entitlement:
+          $ref: '#/components/schemas/TenantCacheScope'
+        perm:
+          $ref: '#/components/schemas/TenantCacheScope'
+        version:
+          $ref: '#/components/schemas/TenantCacheScope'
+
+    TenantCacheScope:
+      type: object
+      description: 单个缓存 scope 在本实例的条目状态（只读快照，无副作用）。
+      properties:
+        scope: { type: string, description: entitlement / perm / version；仅权益段给出 }
+        state:
+          type: string
+          enum: [HIT, STALE, EXPIRED, MISS]
+          description: |
+            仅权益段给出。HIT=条目在且代际号与库一致；STALE=代际号落后（下一个请求就会重算，不必等 TTL）；
+            EXPIRED=条目还在但 TTL 到点（观测时顺手清掉）；MISS=这个租户在本实例没算过。
+        entryEpoch: { type: integer, format: int64, description: 条目里的代际号；-1 = 本实例无该条目 }
+        dbEpoch: { type: integer, format: int64, description: 库里的代际号（与 epochs 同源同一值） }
+        stale: { type: boolean, description: 是否落后（= state 为 STALE） }
+        ttlSeconds: { type: integer, description: 该 scope 的 TTL 秒数：perm 10 / entitlement 60 / version 60 }
+        ttlLeftMs: { type: integer, format: int64, description: 条目剩余寿命（毫秒）；无条目或已过期时为 0 }
+        entries: { type: integer, description: 该租户键前缀下聚合到的条目数（含已过期但尚未清掉的） }
+        live: { type: integer, description: 其中未过期的条数 }
+        minTtlLeftMs: { type: integer, format: int64, description: 未过期条目中最短的剩余寿命（毫秒）；没有未过期条目时为 0 }
+        platformEntries: { type: integer, description: 平台通道（不分租户）条目数；仅 version 段给出 }
+        platformLive: { type: integer, description: 平台通道未过期条数；仅 version 段给出 }
+        platformStale: { type: integer, description: 平台通道落后条数；仅 version 段给出 }
+        platformEpoch: { type: integer, format: int64, description: NO_TENANT 行的 version 代际号；仅 version 段给出 }
+
+    PlanImpactSummary:
+      type: object
+      description: 预演摘要（给前端一句话读）
+      properties:
+        lostFeatureCount: { type: integer, description: 会失效的功能数 }
+        gainedFeatureCount: { type: integer, description: 会新增的功能数 }
+        affectedGrantCount: { type: integer, description: 受影响授权行条数（一行可持多个权限点，按「行 落 掉的功能」计） }
+        affectedUserCount: { type: integer }
+        affectedRoleCount: { type: integer }
+        byState:
+          type: object
+          description: 受影响授权行按「此刻状态」分布
+          properties:
+            ACTIVE: { type: integer }
+            FUTURE: { type: integer }
+            EXPIRED: { type: integer }
+
+    PlanImpactFeature:
+      type: object
+      properties:
+        code: { type: string, example: data.care.manage, description: 功能码（与权限点 code 同名） }
+        name: { type: string, example: 照护计划 }
+        grantCount: { type: integer, description: 落在该功能上的授权行条数（仅 lostFeatures 带，gainedFeatures 省略） }
+        userCount: { type: integer, description: 涉及账号数（仅 lostFeatures 带） }
+        roleCodes:
+          type: array
+          description: 涉及角色编码（仅 lostFeatures 带）
+          items: { type: string }
+
+    PlanImpactGrant:
+      type: object
+      description: 一条受影响的授权行（只读展示；不会被改动）
+      properties:
+        grantId: { type: integer, format: int64, description: user_roles.id，一条授权行 }
+        userId: { type: integer, format: int64 }
+        username: { type: string }
+        realName: { type: string, nullable: true }
+        roleId: { type: integer, format: int64 }
+        roleCode: { type: string, example: CARE_STAFF }
+        roleName: { type: string, example: 护理员 }
+        orgId: { type: integer, format: int64, description: 0 = 全租户（org 0） }
+        orgName: { type: string, nullable: true }
+        featureCode: { type: string, description: 这条授权行「落在这个会失效的功能」上 }
+        effectiveFrom: { type: string, nullable: true, description: yyyy-MM-dd HH:mm:ss；空 = 立即生效 }
+        effectiveTo: { type: string, nullable: true, description: yyyy-MM-dd HH:mm:ss；空 = 长期有效 }
+        state: { type: string, enum: [ACTIVE, FUTURE, EXPIRED], description: 此刻状态（左闭右开） }
+
+    PlanImpact:
+      type: object
+      description: 换档影响预演结果（只读）
+      properties:
+        tenantId: { type: integer, format: int64 }
+        tenantCode: { type: string, nullable: true }
+        tenantName: { type: string, nullable: true }
+        currentPlanCode: { type: string, nullable: true }
+        currentPlanName: { type: string, nullable: true }
+        currentFeatureCount: { type: integer, description: 当前实际生效功能数（已算入 overrides） }
+        targetPlanCode: { type: string }
+        targetPlanName: { type: string }
+        targetFeatureCount: { type: integer, description: 换成目标档后的功能数（同样叠加 overrides） }
+        direction: { type: string, enum: [DOWNGRADE, UPGRADE, MIXED, SAME] }
+        lostFeatures:
+          type: array
+          items: { $ref: '#/components/schemas/PlanImpactFeature' }
+        gainedFeatures:
+          type: array
+          items: { $ref: '#/components/schemas/PlanImpactFeature' }
+        affectedGrants:
+          type: array
+          items: { $ref: '#/components/schemas/PlanImpactGrant' }
+        summary: { $ref: '#/components/schemas/PlanImpactSummary' }
+        note:
+          type: string
+          description: 给运营看的中文说明（含「授权行一条都不会被改动」「本接口只读」）
+
+    SubscriptionUpdateResult:
+      type: object
+      description: 变更后的租户视图 + 订阅块
+      allOf:
+        - $ref: '#/components/schemas/TenantVO'
+      properties:
+        subscription:
+          type: object
+          description: 变更后的那条订阅
+          properties:
+            id: { type: integer, format: int64 }
+            planCode: { type: string, example: PRO }
+            planName: { type: string, example: 专业版 }
+            featureCount: { type: integer, example: 8 }
+            status: { type: string, enum: [ACTIVE, GRACE], example: ACTIVE }
+            startAt: { type: string, example: '2026-12-26 20:43:32' }
+            endAt: { type: string, nullable: true, description: 空 = 长期有效 }
+            graceUntil:
+              type: string
+              nullable: true
+              description: 宽限到期；GRACE 时为 tenants.expire_at 的值，空 = 无宽限
+        previousPlanCode:
+          type: string
+          nullable: true
+          description: 变更前的套餐编码（没换档时与 planCode 相同）
+        impact:
+          allOf:
+            - $ref: '#/components/schemas/PlanImpact'
+          nullable: true
+          description: |
+            v5.1。换档时顺带给的影响摘要（与 GET plan-impact 同形），只续约/没换档时为 null。
+            降档/混档时它只是「提示」：授权行一条都不动，前端据此在 toast 里追加一句代价。
+
+    PageOfTenant:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantVO'
+
+    TenantCreatePayload:
+      type: object
+      required: [code, name]
+      properties:
+        code:
+          type: string
+          pattern: '^[A-Z][A-Z0-9_]{1,63}$'
+          description: 租户编码（登录时用），大写字母开头，只含大写字母/数字/下划线，2–64 位；开通后不可改
+        name: { type: string, maxLength: 128, description: 机构名称，也是顶层组织名称 }
+        shortName: { type: string, maxLength: 64, nullable: true }
+        type:
+          type: string
+          enum: [ORG, GROUP]
+          default: ORG
+          description: 机构（单店）/ 集团（下挂多机构）；顶层组织 type 跟着变
+        expireAt:
+          type: string
+          nullable: true
+          description: 服务到期，yyyy-MM-dd（按当天 23:59:59）或 yyyy-MM-dd HH:mm:ss；不能早于当前时间；空 = 不设到期
+          example: '2027-12-31'
+        adminUsername:
+          type: string
+          pattern: '^[a-zA-Z0-9_.-]{3,64}$'
+          default: admin
+          description: 初始管理员账号（租户内唯一）
+        adminRealName: { type: string, maxLength: 64, default: 机构管理员 }
+        adminPassword:
+          type: string
+          minLength: 8
+          maxLength: 64
+          nullable: true
+          description: 不给则生成 12 位随机密码，明文只在本次响应出现一次
+        remark: { type: string, maxLength: 255, nullable: true, description: 落 tenants.remark，可注明开通来源 }
+        planCode:
+          type: string
+          enum: [BASIC, PRO]
+          default: PRO
+          description: 开通即开套餐。默认 PRO（8 项）保证「建档→评估→派单→护理员执行」能立刻跑通；BASIC（4 项）用于受限演示或降配
+
+    TenantCreateResult:
+      type: object
+      properties:
+        tenant:
+          $ref: '#/components/schemas/TenantVO'
+        organization:
+          type: object
+          properties:
+            id: { type: integer, format: int64 }
+            name: { type: string }
+            type: { type: string, enum: [ORG, GROUP] }
+            path:
+              type: string
+              example: /7/
+              description: 物化路径，根节点形如 /orgId/（斜杠包组织 id）
+            level: { type: integer, example: 0 }
+        role:
+          type: object
+          properties:
+            id: { type: integer, format: int64 }
+            code: { type: string, example: ORG_ADMIN }
+            name: { type: string, example: 机构管理员 }
+            dataScopeType: { type: string, example: SELF }
+            permissionCount: { type: integer, example: 7 }
+        admin:
+          type: object
+          properties:
+            userId: { type: integer, format: int64 }
+            username: { type: string }
+            realName: { type: string }
+            userType: { type: string, example: STAFF }
+            initialPassword:
+              type: string
+              description: 明文初始密码，只在本次响应出现一次；关闭后库里只剩哈希
+            passwordGenerated:
+              type: boolean
+              description: true = 服务端自动生成；false = 调用方指定
+        subscription:
+          type: object
+          description: 开通时落下的那条订阅（与租户同到期）
+          properties:
+            id: { type: integer, format: int64 }
+            planCode: { type: string, example: BASIC }
+            planName: { type: string, example: 基础版 }
+            featureCount: { type: integer, example: 4 }
+            status: { type: string, enum: [ACTIVE, GRACE], example: ACTIVE }
+            startAt: { type: string, example: '2026-12-26 20:43:32' }
+            endAt:
+              type: string
+              nullable: true
+              description: 与 tenants.expire_at 一致；空 = 长期有效
+
+    SweepReport:
+      type: object
+      description: 一次清扫的结果（定时 Job 日志与手动触发响应同形）
+      properties:
+        toGrace:
+          type: integer
+          example: 1
+          description: 本次 ACTIVE→GRACE 迁移条数
+        toExpired:
+          type: integer
+          example: 0
+          description: 本次 →EXPIRED 迁移条数（含 GRACE 到期与直接过期）
+        tenantsExpired:
+          type: integer
+          example: 0
+          description: 本次把 tenants.status 置 2 的条数（只动原本 1 正常的）
+        tenantsGraceExtended:
+          type: integer
+          example: 1
+          description: 本次把 tenants.expire_at 顺延到 grace_until 的条数
+        tenantIds:
+          type: array
+          description: 本次被触达的租户 id（用于按需排查与缓存失效）
+          items: { type: integer, format: int64 }
+        changed:
+          type: boolean
+          description: 是否真的改了什么（任一段迁移条数 > 0）；幂等判据，重复调用为 false
+
+    AuditTargetState:
+      type: string
+      enum: [NORMAL, DISABLED, EXPIRED, DELETED, MISSING]
+      description: |
+        NORMAL 正常 / DISABLED 已停用 / EXPIRED 已过期 / DELETED 已删除 / MISSING 记录指向的机构已不存在。
+        判的是当前状态，机构恢复后历史记录回到 NORMAL（v4.7）。
+
+    AuditLogTarget:
+      type: object
+      description: 审计行指向的机构（v4.7）。只能由 tenants 表反查，不含租户业务数据
+      properties:
+        tenantId: { type: integer, format: int64 }
+        code: { type: string, nullable: true, example: T2 }
+        name: { type: string, nullable: true, example: 二号示范养老机构 }
+        state:
+          $ref: '#/components/schemas/AuditTargetState'
+
+    AuditDeadSummary:
+      type: object
+      description: 死语境汇总（v4.7）
+      properties:
+        deadRows:
+          type: integer
+          description: 指向已失效机构的记录总数（不受 limit 影响）
+        deadTargetCount:
+          type: integer
+          description: 本次实际列出的机构数
+        targetsTruncated:
+          type: boolean
+          description: true = 死语境机构多于 limit，列表只给了最近若干家
+        limit: { type: integer, example: 30 }
+        targets:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/AuditLogTarget'
+              - type: object
+                properties:
+                  auditCount: { type: integer, description: 指向该机构的记录数 }
+                  lastAuditAt: { type: string, nullable: true, example: '2026-12-27 10:20:31' }
+        scannedAt: { type: string, example: '2026-12-27 10:21:05' }
+
+    AuditLogRow:
+      type: object
+      properties:
+        target:
+          $ref: '#/components/schemas/AuditLogTarget'
+          description: 对象机构现状（v4.7）；只有 resourceType=tenant 且 resourceId 是数字时才有
+        id: { type: integer, format: int64 }
+        action: { type: string, example: platform.maintenance.sweep }
+        moduleCode: { type: string, nullable: true, example: platform }
+        resourceType: { type: string, nullable: true, example: TENANT }
+        resourceId: { type: string, nullable: true, example: '7' }
+        operatorName: { type: string, nullable: true, example: 平台运营 }
+        result:
+          type: string
+          enum: [SUCCESS, FAIL, DENIED]
+          description: 动作结果；FAIL 也留痕，DENIED 是「被拒/被锁」这类非异常拒绝（v5.7 的锁定事件用它）
+        ip: { type: string, nullable: true }
+        traceId: { type: string, nullable: true, description: 与响应头 X-Trace-Id 同源 }
+        createdAt: { type: string, nullable: true, description: yyyy-MM-dd HH:mm:ss }
+        detail:
+          type: string
+          nullable: true
+          description: >
+            after_digest 的原文 JSON 字符串（v5.7，前端自行 JSON.parse）。锁定事件里含
+            dimension / tenantCode / username / failures / ipMasked / lockSeconds / reason。
+            其它动作大多为 null。
+
+    PageOfAuditLog:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogRow'

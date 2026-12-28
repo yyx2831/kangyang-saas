@@ -1,0 +1,112 @@
+name: db-check
+
+on:
+  push:
+    paths:
+      - 'db/**'
+      - 'deploy/**'
+      - 'server/**'
+      - 'frontend-web/**'
+  pull_request:
+    paths:
+      - 'db/**'
+      - 'deploy/**'
+      - 'server/**'
+      - 'frontend-web/**'
+
+jobs:
+  migration-and-selfcheck:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0.19
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: kangyang
+        ports:
+          - 33306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+          --health-start-period=45s
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mysql client
+        run: sudo apt-get update && sudo apt-get install -y default-mysql-client
+
+      - name: Migrate V1 + V2 + V3 + V4 + V5 + seed（含开发账号、院区范围与院区管理员、自定义数据范围明细、档案归属列、平台账号与 token 版本戳，验证幂等）
+        run: |
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V1__l0_core.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V2__l1a_profile.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V3__l1b_care.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V4__l1e_token_version.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V4__l1e_token_version.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V5__l1d_elder_org.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/migration/V5__l1d_elder_org.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l0.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_dev_auth.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_dev_auth.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_core_perms.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_core_perms.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1a_perms.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1a_perms.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1b_perms.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1b_perms.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1c_care_staff.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1c_care_staff.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1d_org_scope.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1d_org_scope.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1e_campus_admin.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1e_campus_admin.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1f_scope_detail.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l1f_scope_detail.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l0_platform.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l0_platform.sql
+          mysql -h127.0.0.1 -P33306 -uroot -proot kangyang < db/seed/seed_l0_plans.sql
+
+      - name: Selfcheck（违规行与数值断言同时判定）
+        run: |
+          mysql -h127.0.0.1 -P33306 -uroot -proot -t kangyang < db/selfcheck/selfcheck_l0_l1a.sql > /tmp/sc.txt
+          cat /tmp/sc.txt
+          python3 db/selfcheck/check_selfcheck.py /tmp/sc.txt
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build（kk-core + kk-start）
+        run: mvn -B -f server/pom.xml package -DskipTests
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend-web/package-lock.json
+
+      - name: Install
+        run: npm ci
+        working-directory: frontend-web
+
+      - name: Typecheck
+        run: npm run typecheck
+        working-directory: frontend-web
+
+      - name: Build
+        run: npm run build
+        working-directory: frontend-web
+

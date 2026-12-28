@@ -1,0 +1,24 @@
+# 本地环境与凭证
+.env.local
+*.local.env
+
+# Java / Maven
+target/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+
+# 前端
+node_modules/
+dist/
+.unpackage/
+
+# IDE
+.idea/
+*.iml
+.vscode/settings.json
+
+# 容器数据与临时
+*.log
+work/
+server/work/

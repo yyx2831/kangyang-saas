@@ -1,0 +1,123 @@
+openapi: 3.1.0
+info:
+  title: 康养 SaaS · 业务工作台（今日概览）
+  version: v5.15
+  description: |
+    v5.15 新增 1 个只读聚合接口 GET /api/v1/dashboard/overview，替换原来的开发者调试页。
+
+    这一屏**不新造口径**：
+    - 床位、在住、院区行、近 7 天任务/入住/退院 → 直接复用 ReportService.campusOverview，
+      因此 `report` 与 GET /api/v1/reports/campus-overview?from=&to= 完全同一份数据、同一句 range.scope。
+    - 今日待执行/已完成/已跳过/逾期未做 → 复用 CareTaskService 的同一份 where
+      （含执行侧「我名下 + 本院区抢单池」的收窄），与 GET /api/v1/care-tasks?shiftDate=&status= 的 total 相等。
+
+    权限：不设 @RequiresPerm，沿用「登录 + 数据范围过滤」。工作台不新增任何越界可见信息；
+    没有 data.bed.manage 的执行侧账号看到的是自己名下与本院区抢单池的任务数、以及范围内院区的床位。
+
+    区间固定为近 7 天（含今天），不是全量累计——运营看的是「这一周在动什么」。
+    无院区范围（orgCount = 0）时前端给出说明，避免被误读成「今天没事」。
+paths:
+  /api/v1/dashboard/overview:
+    get:
+      tags: [dashboard]
+      summary: 工作台今日概览（近 7 天窗口 + 今日任务四数）
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 概览
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DashboardOverview'
+        '401':
+          description: 未登录或 token 失效
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ApiResult:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: 0 表示成功
+        message:
+          type: string
+        data: {}
+    DashboardRange:
+      type: object
+      required: [from, to, days]
+      properties:
+        from:
+          type: string
+          description: 窗口起始日 yyyy-MM-dd（含）
+        to:
+          type: string
+          description: 窗口结束日 yyyy-MM-dd（含，等于 date）
+        days:
+          type: integer
+          description: 窗口天数，固定 7
+    DashboardToday:
+      type: object
+      required: [shiftDate, pending, done, skipped, overdue]
+      properties:
+        shiftDate:
+          type: string
+          description: 四数统计的班次日期，正常等于 date
+        pending:
+          type: integer
+          description: 该班次日期、状态 PENDING 的任务数（与任务页 total 同口径）
+        done:
+          type: integer
+          description: 该班次日期、状态 DONE
+        skipped:
+          type: integer
+          description: 该班次日期、状态 SKIPPED
+        overdue:
+          type: integer
+          description: 班次日期早于今天、仍 PENDING 的任务数（执行侧同样只看自己名下 + 本院区抢单池）
+    DashboardOverview:
+      type: object
+      required: [date, range, today, report]
+      properties:
+        date:
+          type: string
+          description: 服务器当天的日期 yyyy-MM-dd
+        range:
+          $ref: '#/components/schemas/DashboardRange'
+        today:
+          $ref: '#/components/schemas/DashboardToday'
+        report:
+          $ref: '#/components/schemas/DashboardReport'
+    DashboardReport:
+      type: object
+      description: 与 GET /api/v1/reports/campus-overview 的响应逐字段相同（同一份实现）
+      required: [tenantWide, scopeOrgIds, orgs, totals, range]
+      properties:
+        tenantWide:
+          type: boolean
+        scopeOrgIds:
+          type: array
+          items:
+            type: integer
+        orgs:
+          type: array
+          items:
+            type: object
+            description: 每个院区一行，字段见 l1e-report.yaml 的 CampusReportOrg
+        totals:
+          type: object
+          description: 字段见 l1e-report.yaml 的 CampusReportTotals
+        range:
+          type: object
+          description: 字段见 l1e-report.yaml 的 CampusReportRange（含 applied 与 scope 人话说明）
