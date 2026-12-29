@@ -11,7 +11,36 @@ info:
     - 账单是**快照**：出账时把档案护理等级抄进 `careLevel`，之后改档案不回改已出账的账单；
     - 一个老人一个账期（`period` = `YYYY-MM`）只有一张账单，重复生成返回既有那张并置 `repeat=true`，不再插入；
     - 账面金额只能等于明细金额之和（`amount` = Σ `items.amount`），价目口径原文由 `priceRule` 原样回给界面。
-    校验口径与 `scripts/bills-smoke.ps1`（45 条）一致。
+    收款（v5.80 / V15 `payments`）在此一并约定：一张账单可以有多笔收款，靠「回单号」去重；
+    钱够了账单自己变 SETTLED，冲回后金额掉下则退回 ISSUED。
+    校验口径与 `scripts/bills-smoke.ps1`（533 条）一致。
+    v5.81 起汇总回三个数（应收 `amount` / 已收 `receivedAmount` / 未收 `outstandingAmount`），
+    分组行也各带 `received`；v5.82 起同一份计算可导成 CSV（`GET /bills/summary/export`，导出写审计）；
+    v5.83 起收款流水可按账期列出来并导出（`GET /bills/payments`，含被冲回的原单与负数冲回单）；
+    v5.84 起流水也带 `byOrg`（按院区合计，只算有效收款，公共池单列、孤儿不进）；
+    v6.5 起单列账龄（`GET /bills/aging`，只认已出账、按到期日分桶，多收单列不混进「欠多久」）；
+    v6.6 起账龄再给一份能直接打电动的清单（`worstOffenders`：只列已过期且仍有未收的单，按逾期天数降序取前 `topN` 条）；
+    v6.7 起同一份账龄可导成 CSV（`GET /bills/aging/export`，含各桶／按院区／按护理档／多收／催收清单，导出写审计）；
+    v6.8 起把原来的「未到期」一档拆成三档（7 天内到期／8–30 天到期／30 天以上到期），共七桶——只有一档时看不出「谁下周该交钱」；
+    v6.9 起账龄再带一份「到期提醒」（`dueSoon`：只列 7 天内到期、仍有未收的单，按剩余天数升序、**不截断**）——催收看欠了多久，提醒看到期前还剩几天，两者方向相反；
+    v7.0 起七桶摊到每个院区（`byOrgBucket`：每院区一行、七桶一个不少、0 张也打），院长能单独看「我这院区下周该收多少」；
+    v7.1 起两份名单每行带院区（`orgId` 公共池为 null、`orgName`）——两个名单都是全租户一份，院长和片区主管拿同一张表，得能按院区分开。
+    v7.2 起多收不再是「一个数」而是能照着退的清单（`overpaidBills`：只列有档案的多收单、`overpaid` = 已收 − 应收，按多收金额降序、**不受 `topN` 影响、不截断**）——知道该退多少，还得知道退给谁。
+    v7.3 起清单后面接了一条能真正执行的退款（`POST /elders/{id}/bills/{billId}/refund`：记一条负数收款单、缺省退全部多收、回单号独立键空间）——只有清单没有入口，等于把要退的钱记在纸上。
+    v7.4 起退款单另起一张台账（`GET /bills/refunds` 与 `/bills/refunds/export`：只列退款单、金额一律正数、每行带原单应收／净收／累计已退／剩余多收／状态，账期按账单账期、`from`/`to` 按退款发生时间）——流水按账期组织、分组合计只算有效收款，「退了多少、退给谁、还剩多少」得有一张能直接对账的表。
+    v7.5 起账单行直接带两个瞬态字段（`refunded`／`overpaid`：`GET /elders/{id}/bills` 与单张详情在读端回填，与账龄 `overpaid`、台账 `billOverpaid` 同一算法）——档案页看一张单，不必再跳去退款台账才知道「退过多少、还剩多少多收」。
+    v7.6 起多收清单能一次退完（`POST /bills/refunds/batch`：逐张调单张退款，单张失败只在 `items[].error` 里记原因、**不整体回滚**，`succeeded + failed = total`，一次最多 200 张）——清单上有几十张时，一张一张点开填金额，等于把「钱该退」这件事拖在纸上。
+    v7.7 起单张账单能导成一张能交给家属的 CSV（`GET /elders/{id}/bills/{billId}/export`：抬头 12 行 + 明细逐行 + 合计核对 + 注与提示，与单张详情同一份计算，导出写审计）——账单页上「这张单」看得到，家属要纸质的就得截图或抄，导出是唯一能直接给出去的东西。
+    v7.8 起退款台账多一维「按经手人」（`byOperator`：谁退的钱能查到人，各桶相加等于 `refundAmount`；没记操作人的那一桶 `operator=null`、单列排最后、不冒充真人）——退款是真金白银出去，按院区、按方式都有了，偏偏没人能回答「这笔是谁退的」。
+    v7.9 起退款台账可分页（`page`／`pageSize`，默认 1／200、每页最多 500；`hasMore` 说「后面还有没有」）——**分页只裁 `list`**，合计与三个分桶一律按全量算；导出不分页，一次摊开（纸上没有「翻页」这件事）。
+    v7.10 起收款流水也可分页（`page`／`pageSize`，默认 1／200、每页最多 500；`hasMore` 说「后面还有没有」）——与退款台账同一套口径：**只裁 `list`**，各类合计、孤儿与按院区／按方式分桶一律按全量；导出不分页。
+    v7.11 起退款台账可按经手人筛（`operator`）：精确匹配显示名，传 `__none__` 只看「没记操作人」的单，空/空白 = 不筛，名字不存在回 200 + 0 笔（不 400）；**筛选在统计之前做**——筛完的合计与三个分桶就是「这部分退款」的全量（与分页叠用时分页仍只裁 `list`），导出跟随筛选并在表头区多一行 `筛选：经手人,<名字>`。
+    v7.12 起收款流水也按经手人筛（`operator`，与 v7.11 同一套口径：范围判定之后、统计之前筛，合计与 `byOrg`／`byOperator`／`byMethod` 都按筛后全量算，`__none__` 只看没记操作人的单，名字不存在回 200 + 0 笔），并新增 `byOperator` 分桶（只算有效收款，各桶相加等于 `recordedAmount`，没记操作人的一桶 `operator=null` 排最后）——退款那一半能查到「谁退的」，收钱这一半也得能查到「谁收的」。同一版顺手修掉导出的隐性截断：`flowCsv` 原经分页函数取数、`list` 被裁到 200，导出最多只导 200 行；现直取全量（受 `FLOW_LIMIT` 2000 约束）。
+    v7.13 起月度汇总再拆一层「按经手人」（`byOperator`：与顶层 `receivedAmount` 同一批凭证，各行净额相加 = 已收、`refunded` 相加 = 本月退款总额，没记操作人一桶 `operator=null` 排最后），导出的汇总 CSV 同步多一段 `按经手人` 并在表头区写明口径——流水那两处都能查到人，只有月度汇总还停在院区／护理档，对账时「这笔钱谁收的」仍要回去翻流水。
+    v7.14 起月度汇总也能按经手人筛（`operator`，同 v7.11／v7.12 的筛法：**筛完再统计**）：只有该人名下的有效凭证进「已收」以及按院区／按护理档的 `received`，各处相加仍等于 `receivedAmount`；**筛人只收窄收款、不收窄账单**——账单上没有经手人（账单是应收，钱才认人），应收／账单张数／老人数仍是范围内全量，`outstandingAmount` = 全部应收 − 此人收款（是他还差多少补上，不是他欠了多少），这条写进 `statusNote`。响应新增 `operator` 回显（没筛为 `null`，筛 `__none__` 原样回 `__none__`），导出跟随并在表头区多一行 `筛选：经手人,<名字>`。
+    v7.15 起月度汇总还能按院区筛（`orgId`）。**语义与筛人相反**：院区是账单上的属性（`org_id` 优先、为空按当前床位推导），所以筛院区是**账和钱一起收窄**——应收、账单张数、老人数、已收、按院区／按护理档／按经手人都只剩这个院区那一份，`outstandingAmount` = 该院区应收 − 该院区已收；两层可叠加（先院区再经手人，叠加时按经手人那段只算该院区凭证）。范围外／不存在的院区不报错、整表回 0 行（与 `GET /bills/payments` 的 `orgId` 同一口径），响应新增 `orgId`／`orgName` 回显，导出跟随并在表头区多一行 `筛选：院区,<id> <名字>`。
+    v7.16 收拾两处「纸上写了、代码里没做」：① `GET /bills/aging` 补 `data.elder.manage` 权限点——从 v6.5 起这个端点没挂 `@RequiresPerm`，而拦截器对无注解的处理方法只验 token，任何持 token 的账号都能把整张应收／逾期／催收名单（老人姓名、院区、欠款金额）拉走，本节从 v6.5 起写的 403 从来没发生过；② 批量退款改为**逐张**落 `payment.refund` 审计行（`resource_id` 是账单 id、`after_digest` 带 `billNo`／`refunded`／`method`）——批量在服务层内部调单张退款、不经过切面代理，原来「每张各一条」那条注解对批量一次都没触发，一次退几十笔账上只有一行 `payment.refund.batch`。
+    v7.17 收口两处并发正确性（复核 F3／F13），对调用方的可见变化只有一条：**同一笔收款被并发冲回时，只有第一路 200、其余回 400「已经冲回过」**，不再可能插出两条负数单（`voucher_key` 里带 `REV-` 的重复行）。做法是锁账单行之后用**锁定读**（`select … for update`）重取收款行再判一次——普通 SELECT 在 REPEATABLE READ 下读事务快照、且同一语句第二次调用会被 MyBatis 一级缓存返回第一份对象，两种都看不到前一个事务刚提交的 REVERSED（v7.17 第一版就是这么红的：三路并发全部看到 RECORDED、插了 3 条负数单）。同一版给 `POST /elders/{id}/bills/{billId}/reverse` 先锁原单行再读状态：冲正单的 `version` 是「同账期 max+1」，两张不同的单同账期并发冲正会算出同一个版本号撞 `uniq_bill_period_version`，现在重算一次再试（最多 3 次），不把并发暴露成 500；「先冲钱再冲账」的那个已收合计也改成锁定读，避免读完快照后看到已冲干净的单里还挂着收款而误回 400。
 servers:
   - url: http://127.0.0.1:38080
 security:
@@ -33,12 +62,36 @@ paths:
         档案被逻辑删、账还留着的（孤儿账单）单独计入 `orphanBills`，**不进合计**——归属无法判定就不猜一个院区。
         `byOrg` 与 `byCareLevel` 的老人数 / 张数 / 金额分别相加都等于顶层合计（一张账只属一位老人、一个护理档快照）。
         `byOrg` 金额倒序、公共池（`orgId=null`）排最后；`byCareLevel` 按固定六档次序（能力完好→…→未评估）。
+        v5.81：`amount` 是**应收**、`receivedAmount` 是**已收**（只算有效收款：`status=RECORDED` 且 `reversalOf` 为空，
+        冲回单是负数凭证、不进合计）、`outstandingAmount` 是**未收**（= 应收 − 已收，后端算好，界面不要自己减）。
+        `byOrg` / `byCareLevel` 每行的 `received` 相加都等于顶层 `receivedAmount`——只拆顶层不拆分组等于让人自己猜哪个桶收了钱。
+        v7.13：再拆一层**按经手人**（`byOperator`）。它和顶层 `receivedAmount` 是同一批凭证（`status=RECORDED` 且 `reversalOf` 为空，
+        含退款负数单），所以每行 `amount`（净额）相加 = `receivedAmount`；`refunded` 是该经手人名下退出去的钱（正数）。
+        没记操作人的凭证（历史接口直调）单独一桶 `operator=null` 排最后，不冒充某个真人。行序：`operator=null` 最后 → 净额倒序 → 经手人名。
+        v7.14：`operator` 可选。筛了以后「已收」以及 `byOrg`／`byCareLevel` 的 `received`、`byOperator` 全部只算这个人的凭证
+        （各处相加仍 = `receivedAmount`）；**应收、账单张数、老人数不收窄**（账单不认人，钱才认人），
+        `outstandingAmount` 变成「全部应收 − 此人收款」——是这个人还差多少补上，不是他欠了多少。
+        `__none__` 只看没记操作人的凭证；不存在的名字回 200、已收 0、`byOperator` 为空；空／纯空白等于不筛。
+        v7.15：`orgId` 可选，空 = 不筛。**与筛人相反，筛院区是账和钱一起收窄**（院区在账上）：
+        应收、账单张数、老人数、已收、`byOrg`／`byCareLevel`／`byOperator` 全部只剩这个院区那一份，
+        `outstandingAmount` = 该院区应收 − 该院区已收；两层可叠加（叠加时按经手人那段只算该院区的凭证）。
+        传了范围外／不存在的院区**不报错**、整表回 0 行，回显的 `orgId`／`orgName` 仍是传进来的那个（不因没数据变 null）。
       parameters:
         - name: period
           in: query
           required: false
           schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
           description: 账期 YYYY-MM；不传 = 当前月。这里只是查，允许未来月份（合计恒为 0）
+        - name: operator
+          in: query
+          required: false
+          schema: { type: string, example: '张护士' }
+          description: 经手人显示名（v7.14，精确匹配）；传 `__none__` 只看没记操作人的凭证；空／纯空白 = 不筛；不存在的名字回 200（已收 0、`byOperator` 为空）
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64, example: 1 }
+          description: 院区 id（v7.15）；空 = 不筛。筛了以后账和钱一起收窄到这个院区（应收／张数／老人数／已收／各分组）；范围外或不存在的院区回 200 + 整表 0 行，不回 400
       responses:
         '200':
           description: 汇总
@@ -52,6 +105,495 @@ paths:
                       data: { $ref: '#/components/schemas/BillSummary' }
         '400':
           description: period 格式错 / 月份越界
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/aging:
+    get:
+      tags: [elder-bills]
+      summary: 应收账款账龄（只读，按到期日分七桶）
+      description: |
+        把「还没收到的钱」按欠了多久分开，用于催收排序。与 `GET /bills/summary` 的唯一口径差别：
+        **只认 `status=ISSUED`（已出账）**——草稿还没出账、谈不上逾期；`CANCELLED` 的原单已被负数冲正单抵掉，
+        再算一次应收就是重复；负数冲正单冲正后是 DRAFT，被重出成 ISSUED 时才进本表（那时它就是一张负应收）。
+        「欠多久」= `periodEnd`（账期最后一天＝到期日）到 `asOf` 的天数：
+        - **未到期**（`< 0`）按剩余天数分三档：还剩 1–7 天（该提醒了）／8–30 天／31 天以上；
+        - **已到期**（`>= 0`）：0–30 / 31–60 / 61–90 / 90+ 四档；到期日当天算逾期第 0 天（进 0–30），但不进催收清单。
+        没有 `period_end` 的单进「30 天以上到期」（算不出天数就不编天数；这种单本不该存在，宁可不出现在该催的名单里）。
+        **桶里只含仍有未收余额的单**（已结清的只在 `totals` 计数，没有账龄意义）；
+        单张「已收 > 应收」（多收）不进桶、不摊到院区，单独计入 `overpaid`——多收是待退的钱，混进账龄会把催收顺序读歪。
+        等式：`Σ buckets.outstanding = totals.outstanding + overpaid.amount`；`byOrg` / `byCareLevel` 同样只含 `outstanding > 0` 的单。
+        孤儿账单（档案已删、账还在）同汇总：钱既不进应收也不进已收。
+        `dueSoon`（v6.9）是到期提醒：只取 `NOT_DUE_7`（7 天内到期）且仍有未收的单，`daysUntilDue` 恒在 1..7，
+        按剩余天数升序（催收按逾期天数降序，两个清单正好反向）；**不受 `topN` 影响、不截断**——
+        快到期被 `topN` 藏起来比欠款更危险：7 天内这几十张就是该打电话的全部工程量，少一张就是漏一家。
+        `byOrgBucket`（v7.0）把七桶摊到每个院区：每行一个院区（与 `byOrg` 同序，公共池 `pool` 排最后），
+        `cells` 恒七个、按七桶固定顺序、0 张的桶也给 0（空桶不是「没算」）。恒等式：
+        **每个院区 `cells` 未收相加 = 该院区 `byOrg.outstanding`**，全院区相加 = 七桶之和。单元复用 `AgingBucket`，桶代码/标签只有一套。
+        多收不只是「一共多少钱」，还要「退给谁」：`overpaidBills`（v7.2）把有档案的多收单列成一单一行，`overpaid` = 已收 − 应收、恒大于 0；
+        按多收金额降序（同额按 `elderId`、`billNo` 定序），**不受 `topN` 影响、不截断**——退钱漏一个人就是漏一个人；
+        没有档案（`elderId` 为空）的多收单进不了清单，只计入 `overpaid` 的张数与金额。
+        **只读**：本端点没有 POST，调了返回 405；不写审计（同 `/summary`，页面刷新会打很多次）。
+        **权限（v7.16 补齐）**：需要 `data.elder.manage`，缺权限回 403——v6.5–v7.15 这个端点没挂权限注解，拦截器只验 token，名单实际可被任何账号拉走（本节写的 403 那时并不成立）。
+      parameters:
+        - name: asOf
+          in: query
+          required: false
+          schema: { type: string, format: date, example: '2026-12-29' }
+          description: 观察日 YYYY-MM-DD；不传 = 今天。给参数是为了让「40 天前欠着」这类场景可复现（冒烟钉死日期）
+        - name: topN
+          in: query
+          required: false
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+          description: 催收清单 `worstOffenders` 最多几条（1..100，缺省 20），只影响这个清单、不影响 `dueSoon`；0 是要一张空表、101 是要全表，都返回 400
+      responses:
+        '200':
+          description: 账龄
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AgingResult' }
+        '400':
+          description: asOf 不是 YYYY-MM-DD（例如 2026-13-99）／topN 不在 1..100
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/summary/export:
+    get:
+      tags: [elder-bills]
+      summary: 导出月度账目汇总 CSV（与 GET /bills/summary 同一份计算）
+      description: |
+        v5.82：把 `GET /bills/summary` 的结果摊成一张能拿去对账的 CSV（UTF-8 带 BOM，Excel 双击不乱码）。
+        与 JSON 版**同一份计算**（同一个 service 方法），不会出现「页面 3900、文件 3900.01」这种事。
+        `period` 规则与 JSON 版一致：可空（空 = 当前月），传了只认 `YYYY-MM`。
+
+        文件结构（五段，空行分隔）：
+        1. 表头区：账期、账期起止、口径（三个数怎么算）、范围（数据范围口径）、孤儿账单张数（钱既不进应收也不进已收）、价目原文；
+           v7.14 筛了经手人时再多一行 `筛选：经手人,<名字>`（筛 `__none__` 写成「未记录（接口直调）」）；
+          v7.15 筛了院区时再多一行 `筛选：院区,<id> <名字>`（两行可同时出现，先经手人后院区）；
+        2. 明细表（列固定 8 列：`段,键,名称,老人数,账单张数,应收,已收,未收`）：
+           - `合计` 一行（键与名称为空）；
+           - `按院区` 每行一个院区（`键` = orgId，公共池为空；`名称` = 院区名）；
+           - `按护理档` 每行一个护理档（`名称` = 档位）；
+        3. 按经手人段（v7.13，列固定 5 列：`段,经手人,凭证笔数,净额,其中退款`）：每行一个人；没记操作人的写「未记录（接口直调）」，排最后；
+        4. 空行；
+        5. 注行（`statusNote` 原文）与提示行（`hint` 原文）。
+
+        金额一律两位小数的纯数字串（**不加千分位**：带千分位 Excel 会当文本，求和全变 0）。负数冲正单原样带负号。
+        本接口写审计 `bill.summary.export`（`resource_type=fee_bill`）——整张对账表被导走是要能追溯的动作；
+        `GET /bills/summary` 本身仍不写审计（页面刷新会打很多次，写审计等于用浏览行为淹没审计表）。
+      parameters:
+        - name: period
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+          description: 账期 YYYY-MM；不传 = 当前月。允许未来月份（合计恒为 0）
+        - name: operator
+          in: query
+          required: false
+          schema: { type: string, example: '张护士' }
+          description: 经手人显示名（v7.14，精确匹配）；传 `__none__` 只看没记操作人的凭证；空／纯空白 = 不筛；导出跟随筛选并在表头区多一行 `筛选：经手人,<名字>`
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64, example: 1 }
+          description: 院区 id（v7.15）；空 = 不筛；导出跟随筛选并在表头区多一行 `筛选：院区,<id> <名字>`，`X-Report-Rows` 按筛后行数重算（不手算）
+      responses:
+        '200':
+          description: CSV 文件（text/csv; charset=UTF-8，首字符 BOM）
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="bill-summary-<YYYYMM>.csv"'
+            X-Report-Rows:
+              schema: { type: string }
+              description: 明细数据行数（合计 1 + 各院区行 + 各护理档行 + 按经手人行），不含表头区与空行
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '400':
+          description: period 格式错 / 月份越界
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/aging/export:
+    get:
+      tags: [elder-bills]
+      summary: 导出应收账款账龄 CSV（与 GET /bills/aging 同一份计算）
+      description: |
+        v6.7：把 `GET /bills/aging` 的结果摊成一张能直接拿去催收／对账的 CSV（UTF-8 带 BOM，Excel 双击不乱码）。
+        与 JSON 版**同一份计算**（同一个 service 方法），不会出现「页面上 4 张、文件里 5 张」这种事——
+        清单对不上，打电话的人和表上的人就不是同一批。
+        `asOf` / `topN` 规则与 JSON 版一致（`topN` 缺省 20、1..100 越界 400）。
+
+        文件结构（空行分隔，六段）：
+        1. 表头区：观察日、口径（只认 ISSUED／结清只在合计／多收单列）、范围、逾期定义（到期日当天不算逾期、不进清单）；
+        2. 汇总表（列固定 8 列：`段,桶,名称,账单张数,老人数,应收,已收,未收`）：
+           - `合计` 一行（`桶`／`名称`／`老人数` 为空——各桶的老人数各自去重，相加不等于全租户老人数，留空比写错数诚实）；
+           - `按桶` 七行固定（7 天内到期 → 8–30 天到期 → 30 天以上到期 → 0–30 → 31–60 → 61–90 → 90+，0 张的桶也打出来，省得让人以为漏了一档）；
+           - `按院区` 每行一个院区（`键` = orgId，公共池为 `pool`）；`按护理档` 每行一个护理档；
+           - `按院区×桶`（v7.0）每院区七行（`桶` = 桶代码、`名称` = 院区名），0 张的桶也打——所以行数恒为「院区数 × 7」；
+        3. 到期提醒（v6.9，v7.1 起列固定 9 列：`老人ID,老人姓名,院区,单号,账期,到期日,未收,剩余天数,桶`）：
+           段头一行 `到期提醒,共 N 张（7 天内到期、仍有未收；按剩余天数升序，不截断）`，
+           行数恒等于 `dueSoon` 条数（**不受 `topN` 影响**，这是和下面催收清单最大的不同）；一张都没有时留一行说明文字；
+        4. 多收一段（v7.2 起小计 + 明细两行表头）：先 `多收,账单张数,金额` 一行小计，紧跟明细表头
+           `老人ID,老人姓名,院区,单号,账期,到期日,应收,已收,多收` 与 `overpaidBills` 逐行（按多收金额降序、**不截断**）；
+           一张都没有时明细段留一行说明文字——多收是待退的钱，既要知道总共多少、也要知道退给谁；
+        5. 催收清单：段头一行 `催收清单,共 N 张，这里显示前 M 张（topN=…）`（N = **截断前**总数），
+           列固定 9 列：`老人ID,老人姓名,院区,单号,账期,到期日,未收,逾期天数,桶`（v7.1 在姓名后插「院区」）；清单为空时留一行说明文字；
+        6. 注行（`statusNote` 原文）与提示行（`hint` 原文）。
+
+        金额一律两位小数纯数字串（**不加千分位**）。本接口写审计 `bill.aging.export`（`resource_type=fee_bill`，
+        `dedupeDaily`）——整张欠款名单被导走要能追溯；`GET /bills/aging` 本身仍不写审计。
+      parameters:
+        - name: asOf
+          in: query
+          required: false
+          schema: { type: string, format: date, example: '2026-12-29' }
+          description: 观察日 YYYY-MM-DD；不传 = 今天
+        - name: topN
+          in: query
+          required: false
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+          description: 导出文件里催收清单最多几行（1..100，缺省 20）；越界同样 400，不静默取默认
+      responses:
+        '200':
+          description: CSV 文件（text/csv; charset=UTF-8，首字符 BOM）
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="bill-aging-<YYYYMMDD>.csv"'
+            X-Report-Rows:
+              schema: { type: string }
+              description: 明细数据行数（合计 1 + 七桶 7 + 各院区行 + 各院区 × 7（院区×桶）+ 各护理档行 + 到期提醒条数 + 多收小计 1 + 多收明细条数 + 清单条数），不含表头区与空行；到期提醒条数与院区×桶都不受 `topN` 影响
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '400':
+          description: asOf 不是 YYYY-MM-DD／topN 不在 1..100
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/payments:
+    get:
+      tags: [elder-bills]
+      summary: 收款流水（某账期的全部收款单，含被冲回的原单与负数冲回单）
+      description: |
+        v5.83：把某账期（可按院区过滤）的收款记录列出来，给对账用。
+        **一张单三种样子，都列出来、不替人合并**（`kind`）：
+        - `有效收款`：`status=RECORDED` 且 `reversalOf` 为空——只有它算「已收」；
+        - `已冲回`：原单，`status=REVERSED`，钱已退回、不再算已收；
+        - `冲回单`：`reversalOf` 指向原单的**负数**凭证，它把原单置成「已冲回」，自己不参与已收的计算。
+
+        `recordedAmount` 与 `GET /bills/summary` 的 `receivedAmount` **同一判据**（RECORDED 且不是冲回单），
+        两处必须相等；「已收 − 冲回单金额」这种算法是错的（会把退款减两遍）。
+        `byMethod` 只统计有效收款，冲回单不进方式汇总，否则现金/转账的账面对不上。
+        孤儿账单（档案已删、账还在）上的有效收款单列在 `orphanCount`/`orphanAmount`，**不进任何合计**，
+        与汇总同口径。范围判定走 `DataScope.allows`，不豁免权限点（孤儿账单上的钱院区账号看不到）。
+
+        v7.10 起明细可分页（`page`／`pageSize`）：**分页只裁 `list`**——`recordedCount`、`recordedAmount`
+        与各类合计、孤儿、`byOrg`／`byMethod` 一律按全量算，翻到第 2 页「已收」也不能变成「本页已收」；
+        `hasMore` 说「后面还有没有」，页数越过末尾回 200 + 空 `list` + `hasMore=false`（不报 400）。
+        导出（`/bills/payments/export`）不分页：一次把 `FLOW_LIMIT` 内的行摊开，纸上没有「翻页」这件事。
+
+        v7.12 起可按经手人筛（`operator`）——点 `byOperator` 里的一个桶就只看那几笔。**筛选在范围判定之后、
+        统计之前做**：`recordedCount`／`recordedAmount`／`refundCount`／`refundAmount`／`receivedAmount`／
+        `orphanCount`／`byOrg`／`byOperator`／`byMethod` 一律按筛完之后的范围算（筛「张护士」时 `byOperator`
+        只剩张护士一桶）；`operator` 按操作人显示名精确匹配（trim 后比较），传 `__none__` 选「没记操作人」那一桶，
+        空/纯空白等同不筛，名字不存在回 200 + 0 笔 + 空表（不 400）。与 `page`／`pageSize` 可叠用：分页仍只裁 `list`。
+      parameters:
+        - name: period
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+          description: 账期 YYYY-MM；不传 = 当前月（与汇总同一套校验：月份 01–12）
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+          description: 只列这个院区的收款；不传 = 你数据范围内的全部（公共池含在内）
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+          description: 第几页（v7.10）；从 1 开始，小于 1 回 400
+        - name: pageSize
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+          description: 每页条数（v7.10）；默认 200、最大 500，越界回 400
+        - name: operator
+          in: query
+          required: false
+          schema: { type: string, example: '张护士' }
+          description: 经手人（v7.12）；按操作人显示名精确匹配，`__none__` = 只看没记操作人的单，空/纯空白 = 不筛
+      responses:
+        '200':
+          description: 收款流水
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PaymentFlow' }
+        '400':
+          description: period 格式错 / 月份越界 / page < 1 / pageSize 不在 1–500
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/payments/export:
+    get:
+      tags: [elder-bills]
+      summary: 导出收款流水 CSV（与 GET /bills/payments 同一份计算）
+      description: |
+        v5.83：与 JSON 版**同一份计算**（直接复用同一个 service 方法），不会出现「页面 9 条、文件 11 条」。
+        文件结构：表头区（账期／账期起止／已收（有效收款合计）／已冲回／冲回单／口径／孤儿收款）→
+        明细表（13 列：`收款ID,账单号,老人,档案号,院区,金额,状态,方式,回单号,收款时间,操作人,冲回指向,备注`）→
+        空行 → `注`（statusNote 原句）与 `提示`（hint）。v5.84 起表头区在「孤儿收款」之后多一段
+        `按院区合计（只算有效收款）：` 每院区一行（`院名,N 笔 / X 元`），公共池一行排最后。
+        金额两位小数、不加千分位（带千分位 Excel 当文本）；
+        负数冲回单原样带负号；UTF-8 BOM。
+        明细最多 2000 行（`truncated` 只影响 `list`，合计永远按全量算——否则「明细加不出合计」又成一笔糊涂账）。
+        v7.12：可按经手人筛（`operator`），导出跟随筛选——表头区多一行 `筛选：经手人,<名字>`（`__none__` 写
+        `未记录（接口直调）`）、明细只留筛中的行、`X-Report-Rows` 是筛后的行数；表头区在按院区段之后多一段
+        `按经手人合计（只算有效收款）：`（`名字,N 笔 / X 元`，`未记录（接口直调）`一行排最后）。
+        导出本身不受 `pageSize` 影响：v7.12 起直接取 `FLOW_LIMIT` 内的全量（此前经分页函数取数、`list` 被裁到 200，
+        导出最多只导 200 行是隐蔽缺陷，已修）。
+        本接口写审计 `bill.payment.flow.export`（`resource_type=payment`）。
+      parameters:
+        - name: period
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+        - name: operator
+          in: query
+          required: false
+          schema: { type: string, example: '张护士' }
+          description: 经手人（v7.12）；按操作人显示名精确匹配，`__none__` = 只看没记操作人的单，空/纯空白 = 不筛
+      responses:
+        '200':
+          description: CSV 文件（text/csv; charset=UTF-8，首字符 BOM）
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="bill-payments-<YYYYMM>[-org<orgId>].csv"'
+            X-Report-Rows:
+              schema: { type: string }
+              description: 明细行数（收款单条数，含冲回单；不含表头区与空行）
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '400':
+          description: period 格式错 / 月份越界
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/refunds:
+    get:
+      tags: [elder-bills]
+      summary: 退款台账（某账期／某院区／某日期区间内的全部退款单，带原单账况）
+      description: |
+        v7.4：把「退出去的钱」单独列成一张表。收款流水（`GET /bills/payments`）里也能看到退款单，
+        但流水按账期组织、`byOrg`/`byMethod` 只算有效收款——「这张单退了几次、一共退了多少、
+        现在还剩多少多收」在流水里要自己一行行加，且退款永远不进任何分组合计。
+
+        本接口只列退款单（`status=RECORDED`、`reversalOf` 为空、金额为负），**金额一律正数展示**
+        （账上它是负数、减的是「已收」）；每行补原账单的 `billDue`（应收）、`billReceived`（净收，
+        含退款）、`billRefunded`（该单累计已退）、`billOverpaid`（净收 − 应收，小于 0 记 0）、
+        `billStatus`（ISSUED／SETTLED／DRAFT／CANCELLED）。
+
+        过滤两个维度别混：`period` 按**账单账期**，`from`/`to` 按**退款发生时间**（两端都含当天）。
+        跨月退款（11 月的单 12 月退）只出现在 11 月账期里，用日期区间也能找到它。
+        孤儿账单（档案已删）上的退款单列在 `orphanCount`/`orphanAmount`，**不进任何合计**；
+        范围判定走 `DataScope.allows`，不豁免权限点。本查询只读、不写审计（同 `GET /bills/summary`）。
+
+        v7.9：明细可分页（`page` 从 1 开始、`pageSize` 默认 200／最大 500）。**只裁 `list`**——
+        `refundCount`／`refundAmount`／`orphanCount`／`byOrg`／`byOperator`／`byMethod` 全按范围全量算，
+        翻页不会让「退款合计」变成「本页合计」。`hasMore` 直接说后面还有没有；页数越过末尾回 200 + 空 `list`，
+        不报 400。可分页区间的总上限仍是 `REFUND_LIMIT`（2000 行），超了 `truncated=true`。
+        v7.11：可按经手人筛（`operator`）——点 `byOperator` 里的一个桶就只看那几笔。
+        **筛选是真筛，不是从全量里挑几行**：`refundCount`／`refundAmount`／`orphanCount`／`byOrg`／
+        `byOperator`／`byMethod` 一律按筛完之后的范围算（筛「张护士」时 `byOperator` 只剩张护士一桶）；
+        `operator` 按操作人显示名精确匹配（trim 后比较，区分全角半角与大小写），传 `__none__` 选「没记操作人」那一桶，
+        空/纯空白等同不筛，名字不存在回 200 + 0 笔 + 空表（不 400）。与 `page`／`pageSize` 可叠用：分页仍只裁 `list`。
+      parameters:
+        - name: period
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+          description: 账期 YYYY-MM，按**账单账期**过滤；不传 = 全部账期（不是「当前月」，与流水不同）
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+          description: 只列这个院区的退款（按老人所属院区判）；不传 = 你数据范围内的全部（公共池含在内）
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date, example: '2026-12-01' }
+          description: 退款发生时间下界（`yyyy-MM-dd`，含当天）；不传 = 不限
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date, example: '2026-12-31' }
+          description: 退款发生时间上界（`yyyy-MM-dd`，含当天）；不传 = 不限；早于 `from` 返回 400
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+          description: 第几页（v7.9），从 1 开始；小于 1 返回 400；越过末尾回 200 + 空表
+        - name: pageSize
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+          description: 每页条数（v7.9），1–500，超了 400；只裁 `list`，合计永远按全量算
+        - name: operator
+          in: query
+          required: false
+          schema: { type: string, example: '张护士' }
+          description: 经手人显示名（v7.11），精确匹配；传 `__none__` = 只看没记操作人的单；空/空白 = 不筛；
+            名字不存在回 200 + 0 笔（不 400）。筛完再统计，合计与三个分桶都按筛后的范围算
+      responses:
+        '200':
+          description: 退款台账
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PaymentRefundLedger' }
+        '400':
+          description: period 格式错 / 日期不是 yyyy-MM-dd / from 晚于 to / page < 1 / pageSize 不在 1–500
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/refunds/export:
+    get:
+      tags: [elder-bills]
+      summary: 导出台款台账 CSV（与 GET /bills/refunds 同一份计算）
+      description: |
+        v7.4：与 JSON 版**同一份计算**（直接复用同一个 service 方法），不会出现「页面 3 条、文件 5 条」。
+        文件结构：表头区（账期／退款发生时间区间／[筛选：经手人]／退款合计／孤儿退款）→
+        `按院区（只算可判归属的退款）：`（每院区一行 `院名,N 笔 / X 元`，公共池排最后）→
+        `按经手人（没记操作人的单列最后一桶）：`（每经手人一行，没记操作人的写「未记录（接口直调）」）→
+        `按退款方式：`（每方式一行）→ 空行 → 明细表（17 列：
+        `退款单ID,账单号,账期,老人,档案号,院区,退款金额,方式,回单号,退款时间,操作人,原单应收,账单净收,累计已退,剩余多收,账单状态,备注`）→
+        空行 → `注`（statusNote 原句）与 `提示`（hint）。
+        金额两位小数、不加千分位；退款金额一律正数（账上是负数）；UTF-8 BOM。
+        明细最多 2000 行（`truncated` 只影响 `list`，合计永远按全量算）。
+        v7.9：**导出不分页**——不受 `page`／`pageSize` 影响（导出接口没有这两个参数），一次把 2000 行内的都摊开。
+        v7.11：可带 `operator` 导出，跟随同一份筛选——与 JSON 版点数一致；筛了人就在表头区多写一行
+        `筛选：经手人,<名字>`（`__none__` 写成「未记录（接口直调）」），明细只含筛后的人。
+        本接口写审计 `bill.refund.export`（`resource_type=payment`）——退钱的名单被带走要能追溯。
+      parameters:
+        - name: period
+          in: query
+          required: false
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-12' }
+        - name: orgId
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date }
+        - name: operator
+          in: query
+          required: false
+          schema: { type: string, example: '张护士' }
+          description: 经手人显示名（v7.11），精确匹配；传 `__none__` = 只看没记操作人的单；空/空白 = 不筛
+      responses:
+        '200':
+          description: CSV 文件（text/csv; charset=UTF-8，首字符 BOM）
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="bill-refunds-<YYYYMM|all>[-org<orgId>].csv"'
+            X-Report-Rows:
+              schema: { type: string }
+              description: 明细行数（退款单条数；不含表头区与空行）
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '400':
+          description: period 格式错 / 日期格式错 / from 晚于 to
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/bills/refunds/batch:
+    post:
+      tags: [elder-bills]
+      summary: 批量退款（多收清单全退 / 按 ids 逐张退）
+      description: |
+        v7.6：把多收待退清单一次退完，或按给定 `ids` 逐张退。**逐张退、不整体回滚**——
+        每张单各调一次 `POST /elders/{id}/bills/{billId}/refund`（各自一条负数收款单、各自一条 `payment.refund` 审计行），
+        单张失败只在该条 `items[].error` 里记原因（没有多收 / 没有档案 / 已作废 / 超额），其余照退。
+        跨单没有事务意义：硬套一个大事务等于「一张状态不对就整批白退」，与「更正记录」的意图正好相反。
+        `ids` 空 = 退 `GET /bills/aging` 的 `overpaidBills`（只含有档案的多收单、**跨全部账期**、按 `DataScope` 过滤）；
+        `period` 空 = 全部账期，给了则只退那个账期的行——**是过滤器，不是「必须等于当前账期」的校验**（不存在的账期回 200 + 0 张）。
+        一次最多 200 张；`ids` 超过 200 或清单超过 200 直接 400（先拦数量，不会退到一半停下）。
+        `method` 必填（`CASH`/`BANK`/`WECHAT`/`ALIPAY`/`OTHER`）：一次退几十笔，钱怎么出去的事后只能靠这一栏。
+        空清单再退回 200 + `total=0`（手滑点第二次不该报错）。
+        写审计 `payment.refund.batch`（`resource_type=payment`，一次一条）；每张单本身另有 `payment.refund`（v7.16 起由服务层逐张补写：批量是内部调单张退款、不过切面代理，注解不会触发；行内 `resource_id` = 账单 id，`after_digest` 带 `billNo`／`elderId`／`refunded`／`method`／`batch=true`）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PaymentBatchRefundCmd' }
+      responses:
+        '200':
+          description: 批量结果（`succeeded + failed = total`；空清单为 `total=0`）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PaymentBatchRefundResult' }
+        '400':
+          description: method 缺 / 非法、一次超过 200 张
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorBody' }
@@ -91,7 +633,9 @@ paths:
       description: |
         `period` 只认 `YYYY-MM`；晚于当前月一律 400（账单是「已经住过的那个月的钱」）。
         档案状态不是 `IN_CARE` 时 400（退院/暂离档案不出月度账单）。
-        同一 (tenantId, elderId, period) 已存在时不新建，返回既有账单且 `repeat=true`。
+        幂等只认「当前有效的那张正单」：同账期已有未作废的正单时不新建，返回它且 `repeat=true`。
+        若该账期前一张正单已被冲正（`CANCELLED`），再次调用会**新建下一版正单**（`version` 递增、单号加 `-C{version}`、`repeat=false`），
+        而不是返回那张已作废的账单（v5.70 修的就是这个）。
       parameters:
         - name: id
           in: path
@@ -151,6 +695,312 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /api/v1/elders/{id}/bills/{billId}/export:
+    get:
+      tags: [elder-bills]
+      summary: 导出单张账单 CSV（与 GET /elders/{id}/bills/{billId} 同一份计算）
+      description: |
+        v7.7：把单张账单摊成一张能直接打印给家属的 CSV（UTF-8 带 BOM，Excel 双击不乱码）。
+        与 JSON 版**同一份计算**（直接复用 `FeeService#billCsv`，不另算一套），不会出现「页面 3900、文件 3800」。
+        账单不属于路径里的长者、或账单不存在 → 404（与详情同一条线，不区分原因，避免探测面）。
+
+        文件结构（空行分隔，三段）：
+        1. 抬头区（`账单号`／`长者`（姓名 + 档案号）／`院区`／`账期`（起止）／`护理等级`／`状态`（中文，
+           草稿单写「草稿（还没出账，不算应收）」）／`开具时间`（草稿写「未出账」）／`应收`／`净收`／
+           `累计已退`／`剩余多收`／`未收`）＋ `价目口径` 原文；
+        2. 明细表（列固定 6 列：`项目,单位,数量,单价,金额,说明`），一张单几项就几行；
+        3. 合计核对行（`合计,应收 X / 明细之和 Y（一致）`；不一致时写明「别拿它当对账依据」）＋
+           注行（净收 / 未收 / 累计已退 / 剩余多收 的口径）＋ 提示行（账单不能改不能删，错了走冲正）。
+
+        口径：`净收` = 有效收款净额（含退款，退完多收归零）；`未收` = 应收 − 净收，小于 0 记 0；
+        `累计已退` = 这张单全部退款单合计；`剩余多收` = 净收 − 应收，小于 0 记 0。
+        金额一律两位小数的纯数字串（**不加千分位**：带千分位 Excel 会当文本，求和全变 0）。
+        不含身份证与手机号——导出件会被转发、被打印，档案里的敏感字段一律不带。
+        本接口写审计 `elder.bill.export`（`resource_type=fee_bill`，同日去重）——
+        「给家属的那张单被带走」是要能追溯的动作；`GET /elders/{id}/bills/{billId}` 本身仍不写审计。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+          description: 长者档案 id
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+          description: 账单 id（必须属于上面那个长者）
+      responses:
+        '200':
+          description: CSV 文件（text/csv; charset=UTF-8，首字符 BOM）
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="bill-<billNo>.csv"'
+            X-Report-Rows:
+              schema: { type: string }
+              description: 明细行数（不含抬头区、空行与合计/注/提示）
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/elders/{id}/bills/{billId}/issue:
+    post:
+      tags: [elder-bills]
+      summary: 出账一张账单（v5.79：DRAFT → ISSUED，记出账时间）
+      description: |
+        「生成」只是把价算出来，「出账」是发给家属、开始要钱——所以是两个动作（方案 §4.92 的 vA）。
+        只接受 DRAFT；置 ISSUED 并写 issued_at（发出这一刻，不是生成那一刻）。
+        幂等靠状态：已是 ISSUED 再点 → 200 + `repeat=true`，返回同一张且**不改写**已记的 issuedAt（第二次点击不是新的出账事实）。
+        CANCELLED → 400（作废只由冲正产生，要改就重新出账成下一版）；SETTLED → 400（钱都收了，不需要再出账）。
+        本版不推进到 SETTLED：那一步等 vB 收款接上，钱够了才由收款动作推进。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 出账结果（bill 为出账后的账单，repeat 说明这次是不是「早就出过账」）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/BillIssueResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/elders/{id}/bills/{billId}/reverse:
+    post:
+      tags: [elder-bills]
+      summary: 冲正一张账单（v5.66：负数红冲，原单置 CANCELLED）
+      description: |
+        出负数红冲单：金额与全部明细取负（原单有什么就冲什么；原单无明细时按合计记一条 REVERSE），原单置 CANCELLED。
+        幂等靠状态：同一原单第二次冲正 → 400（已 CANCELLED），不会出第二张；冲正单本身（correctionOf 非空）→ 400。
+        只有 DRAFT / ISSUED 可冲正；SETTLED / CANCELLED → 400。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: reason
+          in: query
+          required: false
+          schema: { type: string }
+          description: 冲正原因；不传或空记「未填原因」，会写进原单 note 与冲正单 note。走 query 而非 body：无 body 的 POST 带 x-www-form-urlencoded 时 @RequestBody 会 500（2026-12-28 实测）
+      responses:
+        '200':
+          description: 冲正结果（新负数单 + 原单当前状态）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/BillReverseResult' }
+        '400':
+          description: 状态不允许冲正 / 冲正单再冲正（40001）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/elders/{id}/bills/{billId}/payments:
+    get:
+      tags: [elder-bills]
+      summary: 一张账单的收款流水（v5.80，只读，按 id 正序）
+      description: |
+        正数与负数都在里面：正常收款是正数，冲回记一条负数单（`reversalOf` 指向被冲的那笔）。
+        所以「有效收款」= `status=RECORDED 且 reversalOf 为空` 的金额之和，负数单不进合计——
+        「冲回一笔 + 重收一笔」若把负数算进去会互相抵成 0，看起来像没收过钱。
+        账单不存在或不属于该老人 → 404（不泄漏探测面）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 收款流水（可能为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Payment' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [elder-bills]
+      summary: 收一笔钱（v5.80：插一条正数收款，钱够则账单转 SETTLED）
+      description: |
+        **只有 ISSUED 能收钱**：DRAFT → 400「先出账」、CANCELLED → 400「已作废」、SETTLED → 400「已结清」。
+        **不许超收**：已收 + 本次 > 应收 → 400，消息带「应收 / 已收 / 本次 / 最多还能收」四个数。
+        **同回单号同金额 = 同一笔**：先认重复、再判状态，任何状态下重放都回同一笔 + `repeat=true`，
+        不新增记账行（收满那一笔上「手抖点两次」也如此）；同回单号不同金额 → 400「已经录过一笔」。
+        现金（`voucherNo` 为空）不去重，同一天分两次交现金就是两笔。
+        并发：同账单的收款/冲回先锁账单行（`select … for update`），数据库层另有唯一键 `(tenant_id, bill_id, voucher_key)` 兜底。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PaymentCreateCmd' }
+      responses:
+        '200':
+          description: 收款结果（payment = 这笔收款；bill = 账单当前状态；received/outstanding = 已收/未收）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PaymentCreateResult' }
+        '400':
+          description: 状态不允许 / 金额非正 / 方式不在白名单 / 回单号过长 / 超收 / 同号不同额（40001）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/elders/{id}/bills/{billId}/payments/{paymentId}/reverse:
+    post:
+      tags: [elder-bills]
+      summary: 冲回一笔收款（v5.80：记负数单，原收款置 REVERSED）
+      description: |
+        冲回是「这笔钱没到账 / 退回」：生成一条金额相反的负数单（`reversalOf` = 原收款 id），原收款置 `REVERSED` + `reversedAt`。
+        账单若原本 SETTLED、冲回后已收 < 应收，退回 ISSUED（**不改写 issuedAt**）；之后才允许冲正账单本身——
+        所以 `POST /{billId}/reverse` 里有「有有效收款先冲回」的门（400「这张账单已经收了 X 元…先冲钱、再冲账」）。
+        冲回单本身不能再冲回 → 400；已冲回的收款再冲 → 400。
+        `reason` 走 query（无 body 的 POST 带 form-urlencoded 时 `@RequestBody` 会 500，2026-12-28 实测）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: paymentId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: reason
+          in: query
+          required: false
+          schema: { type: string }
+          description: 冲回原因；会写进负数单 note（含原回单号）
+      responses:
+        '200':
+          description: 冲回结果（reversal = 负数单；original = 被冲回的原收款；bill = 账单当前状态）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PaymentReverseResult' }
+        '400':
+          description: 冲回单再冲回 / 该收款已冲回（40001）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+
+  /api/v1/elders/{id}/bills/{billId}/refund:
+    post:
+      tags: [elder-bills]
+      summary: 退一笔多收（v7.3：记一条负数收款单，钱退给家属）
+      description: |
+        退款是「收多了要退」，不是「收错了」：冲回会把原单置 REVERSED、负数单指向原单；
+        退款保留原收款单，只加一条 `status=RECORDED`、`reversalOf` 为空、`amount < 0` 的单。
+        它按既有的「有效收款」判据（RECORDED 且 reversalOf 为空）进「已收」的净额，所以退完多收自动归零、
+        账龄里的 `overpaid` 与「多收待退」清单（v7.2）自己消失——不新增表、不新增「已退」列。
+        三条边界：
+        - 只能退「多收」那部分：`refundAmount` 缺省 = 全部多收；超过多收 → 400（消息带应收／已收／多收／最多能退），
+          退成欠款请走冲回重收；没有多收的单直接 400（不让人拿退款当预收退回用）；
+        - DRAFT（没出账）与 CANCELLED（已作废）的单 → 400；
+        - 回单号走独立键空间 `REF:{回单号}`（现金 `CASHREF-{billId}-{nanoTime}`），与收款的 `V:` / `CASH-` 不串；
+          同回单号同金额重放 → 200 + `repeat=true`，不新增记账行。
+        账单状态由钱推着走（两个方向都推）：退成「刚刚好」→ SETTLED；从 SETTLED 退到应收之下（正常不会发生，防御）→ 退回 ISSUED，不改写 `issuedAt`。
+        并发：与收款共用「先锁账单行」（`select … for update`），数据库层唯一键兜底。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: billId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PaymentRefundCmd' }
+      responses:
+        '200':
+          description: 退款结果（payment = 负数退款单；bill = 账单当前状态；overpaidRemaining = 还剩多少多收）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PaymentRefundResult' }
+        '400':
+          description: 状态不允许 / 没有多收 / 退款超多收 / 金额非正 / 方式不在白名单 / 同号不同额（40001）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorBody' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -201,9 +1051,424 @@ components:
           description: true = 这次没有新建，返回的是早已出过的同一张账单
       required: [bill, repeat]
 
+    BillIssueResult:
+      type: object
+      description: '出账结果（v5.79）：bill = 出账后的账单（status 已置 ISSUED、issuedAt 有值）；repeat = true 表示这次没有出账动作、返回的是早就出过的那张（issuedAt 未被改写）'
+      properties:
+        bill: { $ref: '#/components/schemas/FeeBill' }
+        repeat: { type: boolean, example: false }
+      required: [bill, repeat]
+
+    BillReverseResult:
+      type: object
+      description: '冲正结果：reversed = 新出的负数红冲单（version≥2、correctionOf = 原单 id、amount 为负）；original = 被冲正的原单（status 已置 CANCELLED、note 记去向）'
+      properties:
+        reversed: { $ref: '#/components/schemas/FeeBill' }
+        original: { $ref: '#/components/schemas/FeeBill' }
+      required: [reversed, original]
+
+    PaymentFlowRow:
+      type: object
+      description: 一张收款单（含冲回单）；`kind` 三态见路径说明
+      required: [id, billId, billNo, period, orgName, amount, kind]
+      properties:
+        id: { type: integer, format: int64 }
+        billId: { type: integer, format: int64 }
+        billNo: { type: string, example: 'FY202612-E1500' }
+        period: { type: string, example: '2026-12' }
+        elderId: { type: integer, format: int64, nullable: true }
+        elderName: { type: string, nullable: true }
+        elderNo: { type: string, nullable: true }
+        orgId: { type: integer, format: int64, nullable: true, description: 为空 = 公共池或孤儿账单 }
+        orgName: { type: string, example: '示范养老机构' }
+        amount: { type: number, description: 冲回单为负（例：-2100.00）；已冲回的原单仍为正 }
+        method: { type: string, enum: [CASH, BANK, WECHAT, ALIPAY, OTHER] }
+        voucherNo: { type: string, nullable: true, description: 现金没有回单号 }
+        paidAt: { type: string, format: date-time, nullable: true }
+        operatorName: { type: string, nullable: true }
+        kind:
+          type: string
+          enum: [有效收款, 已冲回, 冲回单, 退款]
+          description: 有效收款 = 算已收；已冲回 = 原单、钱已退回；冲回单 = 负数凭证；退款（v7.3）= 多收退给家属的负数单，进「已收（净额）」
+        reversalOf: { type: integer, format: int64, nullable: true, description: 冲回单指向的原收款 id }
+        reversedAt: { type: string, format: date-time, nullable: true, description: 原单被冲回的时间 }
+        note: { type: string, nullable: true }
+
+    PaymentFlowOrg:
+      type: object
+      description: 一个院区的收款合计（只算有效收款；`orgId` 为空 = 租户公共池）
+      required: [orgName, count, amount]
+      properties:
+        orgId: { type: integer, format: int64, nullable: true }
+        orgName: { type: string, example: '公共池（未指定院区）' }
+        count: { type: integer, description: 有效收款笔数 }
+        amount: { type: number, description: 有效收款金额合计（两位小数） }
+
+    PaymentFlowMethod:
+      type: object
+      description: 按收款方式的合计（只算有效收款）
+      required: [method, count, amount]
+      properties:
+        method: { type: string, enum: [CASH, BANK, WECHAT, ALIPAY, OTHER] }
+        count: { type: integer }
+        amount: { type: number }
+
+    PaymentFlow:
+      type: object
+      description: 收款流水（账期 + 各种合计 + 按院区／按经手人／按方式 + 明细；v7.10 起明细可分页，合计仍按全量；
+        v7.12 可按经手人筛并回按经手人分桶）
+      required: [period, periodStart, periodEnd, rows, truncated, page, pageSize, hasMore,
+                 recordedCount, recordedAmount,
+                 reversedCount, reversedAmount, reversalCount, reversalAmount, refundCount, refundAmount,
+                 receivedAmount, orphanAmount, byOrg, byOperator, byMethod, list, statusNote, hint]
+      properties:
+        period: { type: string, example: '2026-12' }
+        periodStart: { type: string, format: date, example: '2026-12-01' }
+        periodEnd: { type: string, format: date, example: '2026-12-31' }
+        operator: { type: string, nullable: true, example: '张护士', description: 回显经手人筛选（v7.12）；null = 未筛；`__none__` = 只看没记操作人的单 }
+        rows: { type: integer, description: 范围内的总条数（含冲回单与已冲回原单） }
+        truncated: { type: boolean, description: true = 明细超上限被截断（合计仍按全量算） }
+        page: { type: integer, description: 当前页码（v7.10，从 1 开始） }
+        pageSize: { type: integer, description: 每页条数（v7.10，默认 200、最大 500） }
+        hasMore: { type: boolean, description: 后面还有没有下一页（v7.10；按已取到的位置判，不看 list.size()==pageSize） }
+        recordedCount: { type: integer, description: 有效收款笔数 }
+        recordedAmount: { type: number, description: 已收（= summary.receivedAmount，同一判据） }
+        reversedCount: { type: integer, description: 被冲回的原单笔数 }
+        reversedAmount: { type: number, description: 被冲回的原单金额合计（正数） }
+        reversalCount: { type: integer, description: 冲回单笔数 }
+        reversalAmount: { type: number, description: 冲回单金额合计（绝对值） }
+        refundCount: { type: integer, description: 退款笔数（v7.3：负数且 reversalOf 为空的单） }
+        refundAmount: { type: number, description: 退款金额合计（绝对值，正数显示） }
+        receivedAmount: { type: number, description: 已收净额 = recordedAmount − refundAmount，与 summary.receivedAmount 同一判据（流水这边多了退款就少了它，两处仍必须相等） }
+        orphanCount: { type: integer, description: 孤儿账单上的有效收款笔数（钱不进任何合计） }
+        orphanAmount: { type: number }
+        byOrg:
+          type: array
+          description: 按院区合计（v5.84）。只算有效收款，各桶 `amount` 相加等于 `recordedAmount`、
+            `count` 相加等于 `recordedCount`；`orgId` 为空的一桶是租户公共池、排最后；孤儿账单
+            上的钱不进这个分组（它们已在 `orphanCount`）
+          items: { $ref: '#/components/schemas/PaymentFlowOrg' }
+        byOperator:
+          type: array
+          description: 按经手人合计（v7.12；只算有效收款，孤儿不进）。各桶 `amount` 相加等于 `recordedAmount`、
+            `count` 相加等于 `recordedCount`；`operator` 为空的一桶是没记操作人的收款（历史接口直调/系统补录），
+            单列、排最后，不冒充某个真人
+          items: { $ref: '#/components/schemas/PaymentFlowOperator' }
+        byMethod:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentFlowMethod' }
+        list:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentFlowRow' }
+        statusNote: { type: string }
+        hint: { type: string }
+
+    PaymentFlowOperator:
+      type: object
+      description: 一个经手人的收款合计（v7.12；只算有效收款，孤儿不进）
+      required: [count, amount]
+      properties:
+        operator: { type: string, nullable: true, description: 操作人显示名；null = 这一笔没记操作人（单列最后一桶） }
+        count: { type: integer, description: 该经手人收了多少笔 }
+        amount: { type: number, description: 该经手人收款金额合计（两位小数） }
+
+    Payment:
+      type: object
+      description: 一笔收款（V15 `payments`）。冲回产生的负数单也是 Payment，靠 `reversalOf` 区分
+      properties:
+        id: { type: integer, format: int64, example: 3 }
+        tenantId: { type: integer, format: int64, example: 1 }
+        billId: { type: integer, format: int64, example: 129 }
+        amount:
+          type: string
+          example: '2100.00'
+          description: DECIMAL(12,2)；冲回单为负数（如 `-2100.00`）
+        method:
+          type: string
+          enum: [CASH, BANK, WECHAT, ALIPAY, OTHER]
+          example: BANK
+          description: 收款方式，写库前大写归一
+        voucherNo:
+          type: string
+          nullable: true
+          example: 'BK-10216'
+          description: 回单号（给人看的银行流水号），现金为 null
+        voucherKey:
+          type: string
+          example: 'V:BK-10216'
+          description: '内部去重键，**界面不要展示**：有回单号时 `V:{回单号}`（退款为 `REF:{回单号}`），现金为 `CASH-{billId}-{nanoTime}`（退款为 `CASHREF-{billId}-{nanoTime}`）。它存在的理由是数据库唯一键 `(tenant_id, bill_id, voucher_key)` 三列都必须 NOT NULL（自检 R2 禁止唯一索引里放可空列），直接拿可空的 voucherNo 做唯一键是假防线'
+        paidAt: { type: string, format: date-time, example: '2026-12-28T19:20:31.774' }
+        operatorId: { type: integer, format: int64, nullable: true, example: 1 }
+        operatorName: { type: string, nullable: true, example: '演示管理员' }
+        status:
+          type: string
+          enum: [RECORDED, REVERSED]
+          example: RECORDED
+          description: RECORDED 有效 / REVERSED 已被冲回（负数单自己也是 RECORDED）
+        reversalOf:
+          type: integer
+          format: int64
+          nullable: true
+          example: null
+          description: 负数单指向被冲回的那笔收款 id；正数为 null。**判「有效收款」就靠它为空**
+        reversedAt: { type: string, format: date-time, nullable: true }
+        note: { type: string, nullable: true, example: '家属现金交付' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PaymentCreateCmd:
+      type: object
+      description: 收款请求体
+      properties:
+        amount:
+          type: number
+          example: 2100
+          description: 大于 0；后端按两位小数 HALF_UP 归一
+        method:
+          type: string
+          example: BANK
+          description: 'CASH / BANK / WECHAT / ALIPAY / OTHER（大小写不敏感，写库前大写）'
+        voucherNo:
+          type: string
+          nullable: true
+          example: 'BK-10216'
+          description: 回单号，可空（现金）；trim 后为空当 null；最长 64 字符
+        note: { type: string, nullable: true, example: '家属银行转账' }
+      required: [amount, method]
+
+    PaymentCreateResult:
+      type: object
+      description: 收款结果
+      properties:
+        payment: { $ref: '#/components/schemas/Payment' }
+        bill: { $ref: '#/components/schemas/FeeBill' }
+        received:
+          type: string
+          example: '2100.00'
+          description: 该账单有效收款合计（冲回单不计）
+        outstanding:
+          type: string
+          example: '1500.00'
+          description: 还差多少（应收 - 已收）
+        repeat:
+          type: boolean
+          example: false
+          description: 'true = 同回单号同金额重放，没有新增记账行，payment 是原来那笔'
+      required: [payment, bill, received, outstanding, repeat]
+
+    PaymentRefundCmd:
+      type: object
+      description: 退款请求体（v7.3）
+      properties:
+        refundAmount:
+          type: number
+          nullable: true
+          example: 30
+          description: 退款金额；**不传 = 退全部多收**；必须大于 0 且不超过当前多收（后端按两位小数 HALF_UP 归一）
+        method:
+          type: string
+          example: CASH
+          description: '钱怎么出去的：CASH / BANK / WECHAT / ALIPAY / OTHER（大小写不敏感，写库前大写）'
+        voucherNo:
+          type: string
+          nullable: true
+          example: 'REF-10216'
+          description: 回单号，可空（现金）；键空间独立为 `REF:{回单号}`；最长 64 字符
+        note: { type: string, nullable: true, example: '家属多交，原路退回' }
+      required: [method]
+
+    PaymentRefundResult:
+      type: object
+      description: 退款结果（v7.3）
+      properties:
+        payment: { $ref: '#/components/schemas/Payment' }
+        bill: { $ref: '#/components/schemas/FeeBill' }
+        received:
+          type: string
+          example: '100.00'
+          description: 退款后该账单的有效收款净额（原收款 + 负数退款）
+        outstanding:
+          type: string
+          example: '0.00'
+          description: 应收 − 已收（退干净后为 0）
+        overpaidRemaining:
+          type: string
+          example: '0.00'
+          description: 还剩多少多收（0 = 退干净了；部分退时是剩余部分）
+        repeat:
+          type: boolean
+          example: false
+          description: 'true = 同回单号同金额重放，没有新增记账行，payment 是原来那笔退款单'
+      required: [payment, bill, received, outstanding, overpaidRemaining, repeat]
+
+    PaymentBatchRefundCmd:
+      type: object
+      description: |
+        v7.6 批量退款请求。`ids` 空 = 走清单全退；`period` 是过滤器；`method` 必填。
+      properties:
+        ids:
+          type: array
+          nullable: true
+          items: { type: integer, format: int64 }
+          description: 指定账单 id（最多 200 个）；空 = 退 `GET /bills/aging` 的 `overpaidBills`
+        period:
+          type: string
+          nullable: true
+          pattern: '^\d{4}-\d{2}$'
+          description: 只退这个账期的清单行；空 = 全部账期（过滤器语义）
+        method: { type: string, enum: [CASH, BANK, WECHAT, ALIPAY, OTHER], description: 钱怎么出去的，必填 }
+        voucherNo: { type: string, nullable: true, maxLength: 64 }
+        note: { type: string, nullable: true, maxLength: 200 }
+      required: [method]
+
+    PaymentBatchRefundItem:
+      type: object
+      description: |
+        一张单的批量结果。`ok=false` 时 `refundedAmount`／`overpaidRemaining` 为 0，原因在 `error`。
+        姓名／院区只有走清单时才有（清单本来已经查齐）；按 `ids` 退时这两栏为 null——调用方自己点的就是那一批人。
+      properties:
+        billId: { type: integer, format: int64, description: '账单不存在时为 -1' }
+        billNo: { type: string, nullable: true }
+        elderId: { type: integer, format: int64, nullable: true }
+        elderName: { type: string, nullable: true }
+        orgName: { type: string, nullable: true }
+        ok: { type: boolean }
+        refundedAmount: { type: number, multipleOf: 0.01, description: '本次退了多少（一律正数）' }
+        overpaidRemaining: { type: number, multipleOf: 0.01, description: '退完后这张单还剩多少多收' }
+        error: { type: string, nullable: true, description: '失败原因（没有多收 / 该单没有档案 / 已作废 / 超额 …）' }
+
+    PaymentBatchRefundResult:
+      type: object
+      description: |
+        批量退款结果。`succeeded + failed = total`；`refundedAmount` 只累加成功的那些。
+        `period` 是本次的账期过滤器（null = 全部账期），不是「当前账期」的断言。
+      properties:
+        period: { type: string, nullable: true, description: '本次账期过滤器；null = 全部账期' }
+        total: { type: integer, description: '本次处理的张数' }
+        succeeded: { type: integer }
+        failed: { type: integer }
+        refundedAmount: { type: number, multipleOf: 0.01 }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentBatchRefundItem' }
+        statusNote: { type: string, description: '口径说明（不整体回滚 / 账上退款单为负数 / total=0 不是错）' }
+        hint: { type: string }
+
+    PaymentRefundRow:
+      type: object
+      description: 退款台账一行（v7.4）：一笔退款 + 它所在账单的当前账况
+      required: [id, billId, billNo, period, elderName, elderNo, orgName, amount, method, refundedAt,
+                 billDue, billReceived, billRefunded, billOverpaid, billStatus]
+      properties:
+        id: { type: integer, format: int64, example: 41, description: 退款单 id（payments.id） }
+        billId: { type: integer, format: int64, example: 129 }
+        billNo: { type: string, example: 'FY-2026-12-0001' }
+        period: { type: string, example: '2026-12', description: 账单账期（不是退款发生月） }
+        elderId: { type: integer, format: int64, nullable: true }
+        elderName: { type: string, nullable: true, example: '张阿姨' }
+        elderNo: { type: string, nullable: true, example: 'A-0001' }
+        orgId: { type: integer, format: int64, nullable: true, description: 公共池为 null }
+        orgName: { type: string, example: '示范养老机构', description: '院区名；公共池「公共池（未指定院区）」、档案已删「档案已删（孤儿账单）」' }
+        amount:
+          type: number
+          example: 40
+          description: 本次退款金额，**正数**（账上该单是负数）；两位小数
+        method:
+          type: string
+          enum: [CASH, BANK, WECHAT, ALIPAY, OTHER]
+          description: 钱怎么出去的
+        voucherNo: { type: string, nullable: true, example: 'REF-10216' }
+        refundedAt: { type: string, format: date-time, description: 退款发生时间（该单的 paidAt） }
+        operatorName: { type: string, nullable: true, example: '演示管理员' }
+        note: { type: string, nullable: true, example: '家属多交，原路退回' }
+        billDue: { type: number, example: 200, description: 原单应收（账单 amount） }
+        billReceived:
+          type: number
+          example: 220
+          description: 该单当前净收 = 全部有效收款相加（含退款，所以退完多收会归零）
+        billRefunded: { type: number, example: 40, description: 该单累计已退（所有退款单合计，正数） }
+        billOverpaid: { type: number, example: 20, description: 剩余多收 = billReceived − billDue，小于 0 记 0 }
+        billStatus:
+          type: string
+          enum: [DRAFT, ISSUED, SETTLED, CANCELLED]
+          example: ISSUED
+          description: 账单当前状态（退干净的单应是 ISSUED 或 SETTLED）
+
+    PaymentRefundLedger:
+      type: object
+      description: 退款台账（v7.4）：退款笔数与金额 + 按院区 + 按经手人 + 按方式 + 分页明细（v7.9）；
+        v7.11 可按经手人筛（合计与分桶都按筛后的范围算）
+      required: [rows, truncated, page, pageSize, hasMore, refundCount, refundAmount, orphanCount,
+                 orphanAmount, byOrg, byOperator, byMethod, list, statusNote, hint]
+      properties:
+        period: { type: string, nullable: true, example: '2026-12', description: 回显账期条件；null = 全部账期 }
+        from: { type: string, format: date, nullable: true, description: 回显退款发生时间下界；null = 不限 }
+        to: { type: string, format: date, nullable: true, description: 回显退款发生时间上界；null = 不限 }
+        operator: { type: string, nullable: true, example: '张护士', description: 回显经手人筛选（v7.11）；null = 未筛；`__none__` = 只看没记操作人的单 }
+        rows: { type: integer, description: 范围内退款单总条数 }
+        truncated: { type: boolean, description: true = 范围内条数超 2000（可分页区间的上限；合计仍按全量算） }
+        page: { type: integer, description: 当前页（v7.9，从 1 开始） }
+        pageSize: { type: integer, description: 每页条数（v7.9，1–500，默认 200） }
+        hasMore: { type: boolean, description: true = 后面还有下一页（按可分页区间算，v7.9） }
+        refundCount: { type: integer, description: 计入合计的退款笔数（不含孤儿） }
+        refundAmount: { type: number, description: 计入合计的退款金额（正数） }
+        orphanCount: { type: integer, description: 孤儿账单上的退款笔数（不进任何合计） }
+        orphanAmount: { type: number }
+        byOrg:
+          type: array
+          description: 按院区合计（**只算退款**，与流水不同）。各桶 `amount` 相加等于 `refundAmount`、
+            `count` 相加等于 `refundCount`；`orgId` 为空的一桶是公共池、排最后
+          items: { $ref: '#/components/schemas/PaymentFlowOrg' }
+        byOperator:
+          type: array
+          description: 按经手人合计（v7.8；只算退款，孤儿不进），各桶 `amount` 相加等于 `refundAmount`。
+            `operator=null` 的一桶是没记操作人的退款（历史接口直调/系统补录），单列、排最后
+          items: { $ref: '#/components/schemas/PaymentRefundOperator' }
+        byMethod:
+          type: array
+          description: 按退款方式合计（只算退款），各桶 `amount` 相加等于 `refundAmount`
+          items: { $ref: '#/components/schemas/PaymentFlowMethod' }
+        list:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentRefundRow' }
+        statusNote: { type: string }
+        hint: { type: string }
+
+    PaymentRefundOperator:
+      type: object
+      description: 一个经手人的退款合计（v7.8；只算退款，孤儿不进）
+      required: [count, amount]
+      properties:
+        operator: { type: string, nullable: true, description: 操作人显示名；null = 这一笔没记操作人（单列最后一桶） }
+        count: { type: integer, description: 该经手人退了多少笔 }
+        amount: { type: number, description: 该经手人退款金额合计（正数，两位小数） }
+
+    PaymentReverseResult:
+      type: object
+      description: 冲回结果
+      properties:
+        reversal:
+          allOf: [{ $ref: '#/components/schemas/Payment' }]
+          description: 新记的负数单（amount 为负、reversalOf = 原收款 id）
+        original:
+          allOf: [{ $ref: '#/components/schemas/Payment' }]
+          description: 被冲回的原收款（status 已置 REVERSED）
+        bill: { $ref: '#/components/schemas/FeeBill' }
+        received:
+          type: string
+          example: '1500.00'
+          description: 冲回后该账单的有效收款合计
+        outstanding:
+          type: string
+          example: '2100.00'
+      required: [reversal, original, bill, received, outstanding]
+
     BillSummary:
       type: object
-      description: 月度账目汇总（只读）。金额全是「已出账」，不是「已收账」——本版账单只有 DRAFT。
+      description: |
+        月度账目汇总（只读）。v5.81 起「已出账／已收」拆成三个数：`amount`（应收）/ `receivedAmount`（已收）/ `outstandingAmount`（未收 = 应收 − 已收）。
+        三者同源同范围：同一批账单、同一套 `DataScope` 判定。`receivedAmount` 的口径是**有效收款**
+        （`status='RECORDED'` 且 `reversalOf` 为空），冲回单是负数凭证、不进合计。
       properties:
         period: { type: string, example: '2026-12', description: 实际统计的账期（不传参时回当前月） }
         periodStart: { type: string, format: date, example: '2026-12-01' }
@@ -217,13 +1482,21 @@ components:
           type: number
           example: 3900.00
           description: 合计金额，JSON 数字、固定两位小数（后端聚合值；账单实体的 amount 仍是 DECIMAL 字符串）
+        receivedAmount:
+          type: number
+          example: 2100.00
+          description: 这批账单上的有效收款合计（`status='RECORDED'` 且 `reversalOf` 为空）；冲回单不进合计。JSON 数字、固定两位小数
+        outstandingAmount:
+          type: number
+          example: 1800.00
+          description: 未收 = `amount` − `receivedAmount`（后端算好再回，界面不要自己减——两处算法早晚会分叉）
         orphanBills:
           type: integer
           example: 0
-          description: 档案已逻辑删除、账还留着的张数；无法判定院区，所以不进合计
+          description: 档案已逻辑删除、账还留着的张数；无法判定院区，所以不进 `amount`、也不进 `receivedAmount`
         statusNote:
           type: string
-          example: '本版账单只有「草稿（DRAFT）」态：这里的金额是已出账，不是已收账（还没建收款）'
+          example: '三个数是同一批账单的三种说法：应收 = 已出账账单金额之和（草稿、已出账、已结清都算，含负数冲正单）；已收 = 这些账单上「有效收款」之和（冲回单不进合计）；未收 = 应收 − 已收。被冲正的账单（CANCELLED）与负数冲正单相加为 0，所以应收仍是真实欠费口径；孤儿账单（档案已删、账还在）单独计数，它的钱既不进应收、也不进已收——拿这张表当收银对账单之前先看这一条'
         scopeNote:
           type: string
           example: '只统计你数据范围内的院区与老人，公共池一并计入；范围外的院区不会出现在这张表里'
@@ -234,10 +1507,30 @@ components:
         byCareLevel:
           type: array
           items: { $ref: '#/components/schemas/BillSummaryLevel' }
+        byOperator:
+          type: array
+          items: { $ref: '#/components/schemas/BillSummaryCollector' }
+          description: '按经手人合计（v7.13）：与 `receivedAmount` 同一批凭证；各行 `amount` 相加 = `receivedAmount`，`refunded` 相加 = 本月退款总额（正数），净额 = 收款 − 退款。没记操作人的一桶 `operator=null` 排最后。v7.14 筛了经手人时这里只剩该人一桶（无凭证则为空数组）'
+        operator:
+          type: string
+          nullable: true
+          example: 张护士
+          description: '本次筛的经手人（v7.14）回显：没筛为 null；筛 `__none__` 原样回 `__none__`；筛了人时应收／账单张数／老人数仍是全量，只有「已收」及其分组合计换了口径（见 `statusNote`）'
+        orgId:
+          type: integer
+          format: int64
+          nullable: true
+          example: 1
+          description: '本次筛的院区 id（v7.15）回显：没筛为 null；传了范围外／不存在的院区也原样回（不因没数据变 null）；筛了院区时账和钱一起收窄到这个院区（与筛人相反，院区在账上）'
+        orgName:
+          type: string
+          nullable: true
+          example: 示范院区
+          description: '本次筛的院区名（v7.15）：没筛为 null；租户里查不到这个名字时写「院区 #<id>」'
         hint:
           type: string
           example: '想多出几个人的账，去「长者档案」逐人出账；这张表只读，不会帮你生成账单'
-      required: [period, elderCount, billCount, amount, orphanBills, byOrg, byCareLevel]
+      required: [period, elderCount, billCount, amount, receivedAmount, outstandingAmount, orphanBills, byOrg, byCareLevel, byOperator, operator, orgId, orgName]
 
     BillSummaryOrg:
       type: object
@@ -254,8 +1547,12 @@ components:
           description: '公共池固定为「公共池（未指定院区）」；查不到名字兜成「院区 #id」'
         elders: { type: integer, example: 1 }
         bills: { type: integer, example: 1 }
-        amount: { type: number, example: 3900.00 }
-      required: [orgId, orgName, elders, bills, amount]
+        amount: { type: number, example: 3900.00, description: 该院区的应收合计 }
+        received:
+          type: number
+          example: 2100.00
+          description: 该院区的已收合计；按院区相加 = 顶层 `receivedAmount`（与 `amount` 的自洽性同一套判据）
+      required: [orgId, orgName, elders, bills, amount, received]
 
     BillSummaryLevel:
       type: object
@@ -266,8 +1563,198 @@ components:
           description: 账单上的护理等级快照按 FeeRule 归并后的六档：能力完好 / 半失能 / 失能 / 重度 / 完全失能 / 未评估
         elders: { type: integer, example: 1 }
         bills: { type: integer, example: 1 }
-        amount: { type: number, example: 3900.00 }
-      required: [careLevel, elders, bills, amount]
+        amount: { type: number, example: 3900.00, description: 该护理档的应收合计 }
+        received:
+          type: number
+          example: 2100.00
+          description: 该护理档的已收合计；按护理档相加 = 顶层 `receivedAmount`
+      required: [careLevel, elders, bills, amount, received]
+
+    BillSummaryCollector:
+      type: object
+      description: |
+        按经手人合计（v7.13，只读）。统计的是 `GET /bills/summary` **同一个范围、同一批凭证**
+        （`status='RECORDED'` 且 `reversalOf` 为空，含退款负数单），所以这不是另一套算法，而是同一笔钱的另一种切法。
+        自洽等式：各行 `amount` 相加 = 顶层 `receivedAmount`；各行 `refunded` 相加 = 本月退款总额；单行 `amount` = 该经手人收款 − `refunded`。
+        没记操作人的凭证（历史接口直调）单独一桶 `operator=null`，排最后。
+      properties:
+        operator:
+          type: string
+          nullable: true
+          example: 张护士
+          description: 凭证上的经手人（`payments.operator_name`，写入时截 64 字）；null = 凭证上没记操作人（接口直调或历史数据）
+        payments: { type: integer, example: 3, description: 该经手人名下的凭证笔数（收款单、退款单都算一笔） }
+        amount:
+          type: number
+          example: 2100.00
+          description: 净额 = 该经手人收款 − 退款（退款是负数凭证，直接相加）；各行相加 = 顶层 `receivedAmount`
+        refunded:
+          type: number
+          example: 0.00
+          description: 该经手人名下退出去的钱（正数表示退了这么多）；`amount + refunded` = 该经手人收到的钱
+      required: [operator, payments, amount, refunded]
+
+    AgingResult:
+      type: object
+      description: |
+        应收账款账龄（v6.5，只读）。口径：只认 `ISSUED`；桶里只含仍有未收余额的单；多收单列 `overpaid`。
+        `buckets` 固定七桶顺序（v6.8 起），界面不要依赖后端顺序之外的排序；金额与汇总同源（DECIMAL 两位小数，JSON 数字）。
+        `dueSoon`（v6.9）与 `worstOffenders` 是两个方向：一个看「还剩几天到期」，一个看「已经欠了几天」。
+        `byOrgBucket`（v7.0）是七桶的院区切面：每院区七桶齐全（0 张也给 0），行序与 `byOrg` 一致。
+        `overpaidBills`（v7.2）与 `overpaid` 配套：一个是汇总数、一个是能直接照着退的明细。
+      properties:
+        asOf: { type: string, format: date, example: '2026-12-29', description: 观察日；不传参时回今天 }
+        basis: { type: string, example: periodEnd, description: 到期日取 `periodEnd`（账期最后一天），不是出账日 }
+        countedStatus: { type: string, example: ISSUED, description: 只统计这个状态；草稿与作废不进 }
+        buckets:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items: { $ref: '#/components/schemas/AgingBucket' }
+        byOrg:
+          type: array
+          items: { $ref: '#/components/schemas/AgingGroup' }
+          description: 只含仍有未收余额的单；金额倒序、公共池（key=`pool`）排最后
+        byOrgBucket:
+          type: array
+          items: { $ref: '#/components/schemas/AgingOrgBucket' }
+          description: 院区 × 桶交叉（v7.0）：每院区一行、`cells` 恒七个（0 张的桶也给 0），行序与 `byOrg` 一致（公共池 `pool` 排最后）；每个院区 `cells` 未收相加 = 该院区 `byOrg.outstanding`
+        byCareLevel:
+          type: array
+          items: { $ref: '#/components/schemas/AgingGroup' }
+          description: 只含仍有未收余额的单；按护理档固定六档次序
+        overpaid: { $ref: '#/components/schemas/AgingOverpaid' }
+        overpaidBills:
+          type: array
+          items: { $ref: '#/components/schemas/AgingOverpaidBill' }
+          description: 多收待退清单（v7.2）：只列有档案的多收单（`elderId` 不为空），按 `overpaid` 降序、同额按 `elderId` / `billNo` 定序；**不受 `topN` 影响、不截断**——条数 ≤ `overpaid.bills`，差额是没有档案的单
+        dueSoon:
+          type: array
+          items: { $ref: '#/components/schemas/AgingDue' }
+          description: 到期提醒（v6.9）：只列 `NOT_DUE_7`（7 天内到期）且仍有未收的单，按 `daysUntilDue` 升序、同天数按 `outstanding` 降序；**不受 `topN` 影响、不截断**（张数恒等于七桶里 `NOT_DUE_7` 的 `bills`）
+        worstOffenders:
+          type: array
+          items: { $ref: '#/components/schemas/AgingOffender' }
+          description: 催收清单：只列**已过期**（过了 `periodEnd`）且仍有未收余额的单，按 `daysPastDue` 降序、同天数按 `outstanding` 降序；最多 `topN` 条
+        offenderBills:
+          type: integer
+          example: 4
+          description: 已过期且有未收的单**总数**（截断前）；`offenderBills > worstOffenders.length` 时界面要写「共 N 张，这里显示前 topN 张」
+        totals: { $ref: '#/components/schemas/AgingTotals' }
+        statusNote: { type: string, description: 三条口径原文：结清不进桶 / 多收单列 / 只认 ISSUED }
+        scopeNote: { type: string, description: 范围说明（DataScope 之后，公共池一并计入） }
+        hint: { type: string }
+      required: [asOf, basis, countedStatus, buckets, byOrg, byOrgBucket, byCareLevel, overpaid, overpaidBills, dueSoon, worstOffenders, offenderBills, totals, statusNote, scopeNote]
+
+    AgingBucket:
+      type: object
+      properties:
+        code: { type: string, enum: [NOT_DUE_7, NOT_DUE_8_30, NOT_DUE_31P, D0_30, D31_60, D61_90, D90P], description: 桶代码，界面用来做稳定 key（顺序固定，见上） }
+        label: { type: string, example: '0–30 天', description: 中文标签（7 天内到期 / 8–30 天到期 / 30 天以上到期 / 0–30 天 / 31–60 天 / 61–90 天 / 90 天以上） }
+        bills: { type: integer, example: 1, description: 桶内账单张数（只算仍有未收余额的单） }
+        elders: { type: integer, example: 1, description: 桶内老人去重数 }
+        amount: { type: number, example: 100.00, description: 桶内应收合计 }
+        received: { type: number, example: 0.00, description: 桶内已收合计（有效收款） }
+        outstanding: { type: number, example: 100.00, description: 桶内未收合计；恒大于 0（已结清的单不进桶） }
+      required: [code, label, bills, elders, amount, received, outstanding]
+
+    AgingGroup:
+      type: object
+      properties:
+        key: { type: string, example: '1', description: 'byOrg 用 orgId（公共池为池字符串 `pool`）；byCareLevel 用护理档名' }
+        name: { type: string, example: 示范养老机构, description: '公共池固定「公共池（未指定院区）」；查不到名字兜「院区 #id」' }
+        bills: { type: integer, example: 1 }
+        elders: { type: integer, example: 1 }
+        amount: { type: number, example: 100.00 }
+        received: { type: number, example: 0.00 }
+        outstanding: { type: number, example: 100.00, description: 该组未收合计；各组相加 = 七桶之和 }
+      required: [key, name, bills, elders, amount, received, outstanding]
+
+    AgingOrgBucket:
+      type: object
+      description: 院区 × 桶交叉的一行（v7.0）——一个院区的七桶，`cells` 固定七个、按七桶顺序，0 张的桶也给 0
+      properties:
+        key: { type: string, example: '1', description: '与 `byOrg` 同一个 key：orgId 字符串，公共池为 `pool`' }
+        name:
+          type: string
+          example: 示范养老机构
+          description: '院区名：公共池固定「公共池（未指定院区）」，查不到名字兜「院区 #id」'
+        cells:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items: { $ref: '#/components/schemas/AgingBucket' }
+          description: 七桶单元，顺序与顶层 `buckets` 完全一致；单元复用 `AgingBucket`（同一套 code/label），未收相加 = 该院区 `byOrg.outstanding`
+      required: [key, name, cells]
+
+    AgingDue:
+      type: object
+      description: 到期提醒的一行（v6.9）——一张 7 天内到期、还有未收余额的账单；与 `AgingOffender` 语义相反（`daysUntilDue` 越大越不急）；v7.1 起带 `orgId` / `orgName`，按院区可分开看
+      properties:
+        elderId: { type: integer, format: int64, example: 1469 }
+        elderName: { type: string, nullable: true, example: 账单老人甲, description: 档案姓名（查不到就 null，与催收清单同一次查询，不编「未知老人」） }
+        orgId: { type: integer, format: int64, nullable: true, example: 4, description: '老人所属院区；公共池（档案没绑院区）为 null' }
+        orgName: { type: string, example: 示范养老机构-二院区, description: '院区名：公共池固定「公共池（未指定院区）」，查不到名字兜「院区 #id」；v7.1 新增，与 `byOrg.name` 同一套写法' }
+        billNo: { type: string, example: FY202612-E1469 }
+        period: { type: string, example: '2026-12' }
+        periodEnd: { type: string, format: date, example: '2026-12-30', description: 到期日；`periodEnd − asOf = daysUntilDue` }
+        outstanding: { type: number, example: 100.00, description: 这张单还欠多少（应收 − 已收），恒大于 0 }
+        daysUntilDue: { type: integer, example: 1, description: 还剩几天到期，恒在 1..7（`9` 是到期前第 9 天，不该出现在这里；到期当天算逾期第 0 天，进 0–30 桶、不进本清单） }
+        bucket: { type: string, enum: [NOT_DUE_7], description: 一定是 `NOT_DUE_7`；留着这一列是为了让界面对两份清单用同一个桶字段着色 }
+      required: [elderId, orgId, orgName, billNo, period, periodEnd, outstanding, daysUntilDue, bucket]
+
+    AgingOffender:
+      type: object
+      description: 催收清单的一行——一张已过期、还有未收余额的账单；v7.1 起带 `orgId` / `orgName`，按院区可分开看
+      properties:
+        elderId: { type: integer, format: int64, example: 1469 }
+        elderName: { type: string, nullable: true, example: 账单老人甲, description: 档案姓名（查不到就 null，不编「未知老人」） }
+        orgId: { type: integer, format: int64, nullable: true, example: 1, description: '老人所属院区；公共池（档案没绑院区）为 null' }
+        orgName: { type: string, example: 示范养老机构, description: '院区名：公共池固定「公共池（未指定院区）」，查不到名字兜「院区 #id」；v7.1 新增，与 `byOrg.name` 同一套写法' }
+        billNo: { type: string, example: FY202606-E1469 }
+        period: { type: string, example: '2026-06' }
+        periodEnd: { type: string, format: date, example: '2026-06-30', description: 到期日；清单里必然早于 `asOf` }
+        outstanding: { type: number, example: 500.00, description: 这张单还欠多少（应收 − 已收），恒大于 0 }
+        daysPastDue: { type: integer, example: 182, description: 逾期天数（`periodEnd` 到 `asOf` 的天数，恒大于 0） }
+        bucket: { type: string, enum: [D0_30, D31_60, D61_90, D90P], description: 与七桶里「已到期」四档同一套分档，供界面按桶着色（清单只含已过期的单，不会出现 NOT_DUE_*） }
+      required: [elderId, orgId, orgName, billNo, period, periodEnd, outstanding, daysPastDue, bucket]
+
+    AgingOverpaid:
+      type: object
+      description: 多收待退——单张账单「已收 > 应收」的那部分，不进账龄
+      properties:
+        bills: { type: integer, example: 1, description: 出现多收的账单张数 }
+        amount: { type: number, example: 10.00, description: 多出来的钱（不是收到的钱本身），待退 }
+      required: [bills, amount]
+    AgingOverpaidBill:
+      type: object
+      description: |
+        多收待退清单的一行（v7.2）——一张「已收 > 应收」的账单，说清这笔多出来的钱该退给谁、退多少。
+        与 `AgingOffender` / `AgingDue` 方向相反：那两个是「别人欠你」，这个是「你欠别人」。
+        只收有档案的单（`elderId` 为空进不了清单，只计入 `AgingOverpaid` 的张数与金额）；
+        排序按 `overpaid` 降序 → `elderId` → `billNo`，**不截断、不受 `topN` 影响**。
+      properties:
+        elderId: { type: integer, format: int64, example: 31 }
+        elderName: { type: string, nullable: true, example: 范围乙, description: 档案姓名（查不到就 null，不编「未知老人」） }
+        orgId: { type: integer, format: int64, nullable: true, example: 4, description: '老人所属院区；公共池（档案没绑院区）为 null' }
+        orgName: { type: string, example: 示范养老机构-二院区, description: '院区名：公共池固定「公共池（未指定院区）」，查不到名字兜「院区 #id」；与 `byOrg.name` 同一套写法（多收单不进 byOrg，名字要单独查回来，否则会退化成「院区 #id」）' }
+        billNo: { type: string, example: smoke-refund-B }
+        period: { type: string, example: '2026-12' }
+        periodEnd: { type: string, format: date, example: '2026-12-31', description: 到期日（照抄账单，不重算） }
+        amount: { type: number, example: 100.00, description: 这张单的应收 }
+        received: { type: number, example: 130.00, description: 这张单的已收（有效收款，只认 RECORDED 且非冲回） }
+        overpaid: { type: number, example: 30.00, description: '= received − amount，恒大于 0；要退的就是这个数，不是收到的钱本身' }
+      required: [elderId, orgId, orgName, billNo, period, periodEnd, amount, received, overpaid]
+
+    AgingTotals:
+      type: object
+      description: 已出账账单的全量三个数（含已结清的单，所以它大于「桶之和」）
+      properties:
+        bills: { type: integer, example: 9 }
+        amount: { type: number, example: 1560.00 }
+        received: { type: number, example: 70.00 }
+        outstanding: { type: number, example: 1490.00, description: '= amount − received；与桶之和差的那部分正是 overpaid' }
+      required: [bills, amount, received, outstanding]
 
     FeeBill:
       type: object
@@ -278,11 +1765,11 @@ components:
         billNo:
           type: string
           example: FY202612-E1407
-          description: '`FY{YYYYMM}-E{elderId}`，永久不可复用；裸键 (tenant_id, bill_no) 唯一'
+          description: '正单第 1 版 `FY{YYYYMM}-E{elderId}`、第 2 版起重出加 `-C{version}`；冲正单 `FY{YYYYMM}-E{elderId}-R{version}`。永久不可复用；裸键 (tenant_id, bill_no) 唯一'
         period:
           type: string
           example: '2026-12'
-          description: 账期 YYYY-MM；裸键 (tenant_id, elder_id, period) 唯一
+          description: 账期 YYYY-MM；唯一键 (tenant_id, elder_id, period, version)（V13 起含版本号，同账期可有多张冲正单）
         periodStart: { type: string, format: date, example: '2026-12-01' }
         periodEnd: { type: string, format: date, example: '2026-12-31' }
         careLevel:
@@ -296,9 +1783,25 @@ components:
           description: DECIMAL(12,2)；= Σ items.amount
         status:
           type: string
-          enum: [DRAFT, ISSUED, SETTLED]
+          enum: [DRAFT, ISSUED, SETTLED, CANCELLED]
           example: DRAFT
-          description: DRAFT 草稿 / ISSUED 已出账 / SETTLED 已结清；本版只写 DRAFT
+          description: DRAFT 草稿 / ISSUED 已出账 / SETTLED 已结清 / CANCELLED 已作废（仅由冲正产生，必有对应负数冲正单）。v5.80 起 SETTLED 由收款推进（有效收款合计 = 应收时自动置位），冲回后金额掉下则退回 ISSUED
+        issuedAt:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-28T15:32:10.123'
+          description: 出账时间（v5.79 / V14）：DRAFT 为 null，ISSUED/SETTLED 有值；与 generatedAt 不是同一件事（先批量算、隔天再发）。冲正后原单保留原出账时间
+        version:
+          type: integer
+          example: 1
+          description: 同账期第几张，正单与冲正单共用一个递增序列；`correctionOf` 为空的是正单（可能 1、3、5…版，重出产生），非空的是某张单的负数冲正单（单号带 `-R{version}`）；唯一键 (tenant_id, elder_id, period, version)
+        correctionOf:
+          type: integer
+          format: int64
+          nullable: true
+          example: null
+          description: 冲正单指向被冲正的原单 id；正单为 null。冲正单本身不能再冲正
         generatedBy:
           type: integer
           format: int64
@@ -320,6 +1823,19 @@ components:
           description: 价目口径原文（瞬态，不落库），界面原样显示
           example: 演示价目：床位费 1200 / 餐饮费 900 / 护理费按档案护理等级（能力完好 1200、半失能 1800、失能 2400、重度 3000、完全失能 3600、未评估 1500），全部按月计，项目演示口径，待机构确认
 
+        refunded:
+          type: string
+          example: '30.00'
+          description: |
+            v7.5 瞬态（不落库、`fee_bills` 无此列）：这张单**累计已退**（所有退款单合计，正数）。
+            只由 `GET /elders/{id}/bills` 与 `GET /elders/{id}/bills/{billId}` 回填；没退过是 `0.00`（不是 null）。
+            写端返回的账单对象（出账／收款／冲回／退款结果）里该字段为 null
+        overpaid:
+          type: string
+          example: '20.00'
+          description: |
+            v7.5 瞬态（不落库）：**剩余多收** = 有效收款净额（`RECORDED` 且 `reversal_of` 为空，天然含负数退款）− 应收，小于 0 记 0。
+            与账龄的 `overpaid`、退款台账的 `billOverpaid` 同一算法，三处必须一致；退干净的单是 `0.00`
     BillItem:
       type: object
       properties:
@@ -328,9 +1844,9 @@ components:
         billId: { type: integer, format: int64, example: 5 }
         itemCode:
           type: string
-          enum: [BED, CARE, MEAL]
+          enum: [BED, CARE, MEAL, REVERSE]
           example: CARE
-          description: BED 床位费 / CARE 护理费 / MEAL 餐饮费；裸键 (tenant_id, bill_id, item_code) 唯一
+          description: BED 床位费 / CARE 护理费 / MEAL 餐饮费；REVERSE 整单冲正（原单无明细时按合计冲正）；裸键 (tenant_id, bill_id, item_code) 唯一
         itemName: { type: string, example: 护理费 }
         unit: { type: string, nullable: true, example: 月 }
         quantity: { type: string, example: '1.00' }

@@ -34,7 +34,7 @@ public class FamilyAuthController {
 
     @GetMapping
     @RequiresPerm("data.consent.manage")
-    @Audit(action = "family.auth.list", module = "data", resourceType = "elder_family_authorization")
+    @Audit(action = "family.auth.list", module = "data", resourceType = "elder_family_authorization", dedupeDaily = true)
     public ApiResult<List<ElderFamilyAuthorization>> list(@RequestParam(required = false) Long elderId,
                                                           @RequestParam(required = false) String status) {
         return ApiResult.ok(familyAuthService.list(elderId, status));
@@ -42,7 +42,7 @@ public class FamilyAuthController {
 
     @GetMapping("/{id}/scopes")
     @RequiresPerm("data.consent.manage")
-    @Audit(action = "family.auth.scope.list", module = "data", resourceType = "family_auth_scope")
+    @Audit(action = "family.auth.scope.list", module = "data", resourceType = "family_auth_scope", dedupeDaily = true)
     public ApiResult<List<FamilyAuthScope>> scopes(@PathVariable long id) {
         return ApiResult.ok(familyAuthService.scopesOf(id));
     }

@@ -26,7 +26,7 @@ public class PermissionController {
 
     @GetMapping
     @RequiresPerm("core.role.manage")
-    @Audit(action = "perm.list", module = "core", resourceType = "permission")
+    @Audit(action = "perm.list", module = "core", resourceType = "permission", dedupeDaily = true)
     public ApiResult<List<Permission>> list(@RequestParam(required = false) String module) {
         LambdaQueryWrapper<Permission> w = new LambdaQueryWrapper<Permission>()
                 .eq(Permission::getStatus, 1)

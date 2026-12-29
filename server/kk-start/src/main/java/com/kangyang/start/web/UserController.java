@@ -38,7 +38,7 @@ public class UserController {
 
     @GetMapping
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.list", module = "core", resourceType = "user")
+    @Audit(action = "user.list", module = "core", resourceType = "user", dedupeDaily = true)
     public ApiResult<PageResult<User>> list(@RequestParam(defaultValue = "1") long page,
                                            @RequestParam(defaultValue = "20") long size,
                                            @RequestParam(required = false) String keyword) {
@@ -55,14 +55,14 @@ public class UserController {
      */
     @GetMapping("/org-candidates")
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.org.candidates", module = "core", resourceType = "organization")
+    @Audit(action = "user.org.candidates", module = "core", resourceType = "organization", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> orgCandidates(@RequestParam(required = false) Long userId) {
         return ApiResult.ok(accountService.orgCandidates(userId));
     }
 
     @GetMapping("/{id}")
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.get", module = "core", resourceType = "user")
+    @Audit(action = "user.get", module = "core", resourceType = "user", dedupeDaily = true)
     public ApiResult<User> get(@PathVariable long id) {
         return ApiResult.ok(accountService.get(id));
     }
@@ -92,7 +92,7 @@ public class UserController {
 
     @GetMapping("/{id}/roles")
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.role.list", module = "core", resourceType = "user_role")
+    @Audit(action = "user.role.list", module = "core", resourceType = "user_role", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> roles(@PathVariable long id) {
         return ApiResult.ok(accountService.rolesOf(id));
     }
@@ -100,7 +100,7 @@ public class UserController {
     /** v4.2：授权明细（来源 / 授予时间 / 生效期 / 当前状态），用于判断「这条授权能不能动」 */
     @GetMapping("/{id}/role-grants")
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.role.grant.list", module = "core", resourceType = "user_role")
+    @Audit(action = "user.role.grant.list", module = "core", resourceType = "user_role", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> roleGrants(@PathVariable long id) {
         return ApiResult.ok(accountService.roleGrants(id));
     }
@@ -111,7 +111,7 @@ public class UserController {
      */
     @GetMapping("/role-grants/expiring")
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.role.grant.expiring", module = "core", resourceType = "user_role")
+    @Audit(action = "user.role.grant.expiring", module = "core", resourceType = "user_role", dedupeDaily = true)
     public ApiResult<Map<String, Object>> expiringGrants(@RequestParam(defaultValue = "7") int days) {
         return ApiResult.ok(accountService.expiringGrants(days));
     }

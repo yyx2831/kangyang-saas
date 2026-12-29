@@ -43,7 +43,7 @@ public class CareTaskController {
 
     @GetMapping
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.list", module = "data", resourceType = "care_task")
+    // v5.87：不挂 @Audit —— 读路径点一次写一行，实测该 action 已在审计表 11,852 行（这是「谁刷新了清单」，不是「谁改了什么」）
     public ApiResult<PageResult<CareTask>> list(@RequestParam(defaultValue = "1") long page,
                                                @RequestParam(defaultValue = "20") long size,
                                                @RequestParam(required = false)
@@ -69,7 +69,7 @@ public class CareTaskController {
      */
     @GetMapping("/export")
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.export", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.export", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ResponseEntity<byte[]> export(@RequestParam(required = false)
                                          @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate shiftDate,
                                          @RequestParam(required = false) Long elderId,
@@ -98,7 +98,7 @@ public class CareTaskController {
     /** 逾期按院区分布（v5.24）：逾期清单上方「各院区逾期」那一行；口径与清单同源（含 beforeDate） */
     @GetMapping("/overdue-summary")
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.overdueSummary", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.overdueSummary", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> overdueSummary(
             @RequestParam(required = false) String beforeDate) {
         return ApiResult.ok(taskService.overdueByOrg(beforeDate));
@@ -111,7 +111,7 @@ public class CareTaskController {
      */
     @GetMapping("/handover")
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.handover", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.handover", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ApiResult<Map<String, Object>> handover(@RequestParam(required = false)
                                                    @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate shiftDate,
                                                    @RequestParam(required = false) Boolean mine,
@@ -127,7 +127,7 @@ public class CareTaskController {
 
     @GetMapping("/orgs")
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.orgs", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.orgs", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> orgs() {
         return ApiResult.ok(taskService.orgs());
     }
@@ -138,7 +138,7 @@ public class CareTaskController {
      */
     @GetMapping("/teams")
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.teams", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.teams", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ApiResult<List<String>> teams() {
         return ApiResult.ok(taskService.teams());
     }
@@ -146,7 +146,7 @@ public class CareTaskController {
     /** 派单下拉：本租户可执行人员 */
     @GetMapping("/executors")
     @RequiresPerm("data.care.manage")
-    @Audit(action = "care.task.executors", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.executors", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> executors() {
         return ApiResult.ok(taskService.executors());
     }
@@ -165,7 +165,7 @@ public class CareTaskController {
 
     @GetMapping("/{id}")
     @RequiresPerm(anyOf = {"data.care.manage", "data.care.execute"})
-    @Audit(action = "care.task.get", module = "data", resourceType = "care_task")
+    @Audit(action = "care.task.get", module = "data", resourceType = "care_task", dedupeDaily = true)
     public ApiResult<CareTask> get(@PathVariable long id) {
         return ApiResult.ok(taskService.get(id));
     }

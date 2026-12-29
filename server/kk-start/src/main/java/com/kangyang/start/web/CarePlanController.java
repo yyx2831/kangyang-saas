@@ -30,7 +30,7 @@ public class CarePlanController {
 
     @GetMapping
     @RequiresPerm("data.care.manage")
-    @Audit(action = "care.plan.list", module = "data", resourceType = "care_plan")
+    @Audit(action = "care.plan.list", module = "data", resourceType = "care_plan", dedupeDaily = true)
     public ApiResult<PageResult<CarePlan>> list(@RequestParam(defaultValue = "1") long page,
                                                @RequestParam(defaultValue = "20") long size,
                                                @RequestParam(required = false) Long elderId,
@@ -40,7 +40,7 @@ public class CarePlanController {
 
     @GetMapping("/{id}")
     @RequiresPerm("data.care.manage")
-    @Audit(action = "care.plan.get", module = "data", resourceType = "care_plan")
+    @Audit(action = "care.plan.get", module = "data", resourceType = "care_plan", dedupeDaily = true)
     public ApiResult<CarePlan> get(@PathVariable long id) {
         return ApiResult.ok(planService.get(id));
     }

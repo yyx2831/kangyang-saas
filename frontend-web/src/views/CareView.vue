@@ -1823,7 +1823,7 @@ onMounted(async () => {
 }
 .c-handover-row.on {
   background: #eaf1fe;
-  outline: 1px solid #2f6fed;
+  outline: 1px solid var(--ky-brand);
 }
 .c-handover-name {
   min-width: 180px;

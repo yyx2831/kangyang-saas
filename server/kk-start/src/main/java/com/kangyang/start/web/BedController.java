@@ -30,7 +30,7 @@ public class BedController {
 
     @GetMapping
     @RequiresPerm("data.bed.manage")
-    @Audit(action = "bed.list", module = "data", resourceType = "bed")
+    @Audit(action = "bed.list", module = "data", resourceType = "bed", dedupeDaily = true)
     public ApiResult<PageResult<Bed>> list(@RequestParam(defaultValue = "1") long page,
                                           @RequestParam(defaultValue = "20") long size,
                                           @RequestParam(required = false) String status,
@@ -40,7 +40,7 @@ public class BedController {
 
     @GetMapping("/{id}")
     @RequiresPerm("data.bed.manage")
-    @Audit(action = "bed.get", module = "data", resourceType = "bed")
+    @Audit(action = "bed.get", module = "data", resourceType = "bed", dedupeDaily = true)
     public ApiResult<Bed> get(@PathVariable long id) {
         return ApiResult.ok(bedService.get(id));
     }

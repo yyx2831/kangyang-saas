@@ -49,8 +49,8 @@ public class BrandService {
 
     private static final Logger log = LoggerFactory.getLogger(BrandService.class);
 
-    /** 内置兜底主色（对白底约 4.55:1，勉强合规）。回退与「查不到品牌包」都落在它身上。 */
-    static final String DEFAULT_PRIMARY = "#2F6FED";
+    /** 内置默认主色「暖阳」（对白底 5.20:1，达标有余量）。回退与「查不到品牌包」都落在它身上。 */
+    static final String DEFAULT_PRIMARY = "#C2410C";
 
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final Pattern TENANT_CODE = Pattern.compile("^[A-Z][A-Z0-9_]{1,63}$");

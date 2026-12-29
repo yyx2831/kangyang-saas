@@ -29,7 +29,7 @@ public class ConsentController {
 
     @GetMapping
     @RequiresPerm("data.consent.manage")
-    @Audit(action = "consent.list", module = "data", resourceType = "consent_record")
+    @Audit(action = "consent.list", module = "data", resourceType = "consent_record", dedupeDaily = true)
     public ApiResult<List<ConsentRecord>> list(@RequestParam(required = false) Long elderId,
                                                @RequestParam(required = false) String subjectType,
                                                @RequestParam(required = false) String consentType) {

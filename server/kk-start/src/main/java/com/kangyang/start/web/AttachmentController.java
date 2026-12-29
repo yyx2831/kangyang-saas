@@ -28,7 +28,7 @@ public class AttachmentController {
 
     @GetMapping
     @RequiresPerm("data.care.manage")
-    @Audit(action = "attachment.list", module = "data", resourceType = "attachment")
+    @Audit(action = "attachment.list", module = "data", resourceType = "attachment", dedupeDaily = true)
     public ApiResult<PageResult<Attachment>> list(@RequestParam(defaultValue = "1") long page,
                                                  @RequestParam(defaultValue = "20") long size,
                                                  @RequestParam(required = false) String bizType,

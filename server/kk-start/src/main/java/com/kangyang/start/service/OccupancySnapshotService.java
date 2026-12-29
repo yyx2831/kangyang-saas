@@ -69,7 +69,13 @@ public class OccupancySnapshotService {
         return record(tenantId, nodes, LocalDate.now(), "SNAPSHOT");
     }
 
-    /** 定时任务：状态正常的租户逐个、全节点记当天。返回每个租户写了多少行 */
+    /**
+     * 状态正常的租户逐个、全节点记当天，返回共写了多少行。
+     *
+     * <p>两个入口共用这一段：23:55 的定时任务（{@code OccupancySnapshotJob}）与平台手动触发
+     * （{@code POST /api/v1/platform/maintenance/snapshot-occupancy}，v5.95）。两者口径必须完全一致——
+     * 手动点一下跟夜里自动记，落进 {@code occupancy_snapshots} 的行不该有差别。</p>
+     */
     public Map<String, Object> recordAllTenants(LocalDate date) {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "select id from tenants where cast(status as signed) = 1 and deleted_at is null order by id");

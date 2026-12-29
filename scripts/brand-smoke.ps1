@@ -42,7 +42,7 @@ param(
     [string]$TenantB = 'T2',
     [string]$AdminA = 'admin',
     [string]$AdminB = 't2admin',
-    [string]$DefaultPrimary = '#2F6FED',     # 内置默认色（实测约 4.55:1，勉强合规）
+    [string]$DefaultPrimary = '#C2410C',     # 内置默认色「暖阳」（实测 5.20:1，达标有余量）
     [string]$GoodPrimary = '#1D4ED8',        # 合规主色，落地按实测替换
     [string]$LowContrastPrimary = '#5B8DEF', # 低对比主色（实测约 3.2:1），用于回退用例
     [string]$GhostTenantCode = 'ZZ_NO_SUCH_TENANT',

@@ -717,6 +717,9 @@ Check 'C117 ★删掉那行 + 再 +1 代际号 → 立刻回到 403（加权限�
 
 $basicPlanId = [int](Sql "select id from plans where code = 'BASIC'")
 $proPlanId = [int](Sql "select id from plans where code = 'PRO'")
+# v7.9 加固：先作废上一轮遗留的 entitlement 缓存条目，让下面的「60 秒」从这次预热请求开始算。
+# 不这么做时，若遗留条目已接近 60 秒末尾，C119 紧接着就可能落空（v7.9 全链偶发红过一次，单组重跑复现不了）。
+Sql "insert into cache_epochs(tenant_id, scope, epoch) values(1, 'entitlement', 1) on duplicate key update epoch = epoch + 1" | Out-Null
 $r = Req -Path '/api/v1/users?page=1&size=5' -Token $tok
 Check 'C118 预热：admin 打账号管理 200（PRO 权益已在缓存里）' ($r.StatusCode -eq 200) "HTTP $($r.StatusCode)"
 Sql "update tenant_subscriptions set plan_id = $basicPlanId where tenant_id = 1 and status in ('ACTIVE','GRACE') and deleted_at is null" | Out-Null

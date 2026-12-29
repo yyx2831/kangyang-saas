@@ -20,5 +20,7 @@ dist/
 
 # 容器数据与临时
 *.log
+# 审计落盘兜底（v5.71）：运行时产物，含操作人与 IP，不入库
+logs/
 work/
 server/work/

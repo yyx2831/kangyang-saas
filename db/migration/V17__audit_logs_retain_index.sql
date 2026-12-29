@@ -1,0 +1,16 @@
+-- =====================================================================
+-- V17（v7.17）：audit_logs(retain_until) 加索引，让「到期台账／批次预演」不再全表扫四遍
+-- ---------------------------------------------------------------------
+-- v7.16 复核 F5 的量化点：AuditRetentionService 一次台账查询里，total/expired/exp30 那段
+-- 是三次 count 同一张表（其中两次带 retain_until < / between 过滤），一次预演又要再扫两遍
+-- （eligibleRows、批次边界 limit N），而 audit_logs 只有主键、(tenant_id)、(trace_id) 三个索引，
+-- retain_until 上什么都没有 → 每次都全表扫。表已经十万行量级，随审计只增不减。
+--
+-- 只加一条普通索引，不动任何列、不动任何数据：
+--   * 「到期了多少行／最早到期日／按年分布」直接走索引范围扫；
+--   * 批次边界 order by id limit N 仍要扫，但过滤条件先经索引把候选集缩小再回表。
+--
+-- 注意：这里不建 (retain_until, id) 复合索引——预演的 order by id 走的是主键排序，
+-- 复合索引前缀是 retain_until 帮不上 order by id，反而多占一份索引空间。
+-- =====================================================================
+alter table audit_logs add index idx_audit_retain_until (retain_until);

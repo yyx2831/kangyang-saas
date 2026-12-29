@@ -7,9 +7,13 @@ import com.kangyang.core.subscription.SubscriptionSweeper;
 import com.kangyang.core.web.ApiResult;
 import com.kangyang.core.web.ErrorCode;
 import com.kangyang.core.web.PageResult;
+import com.kangyang.start.service.AuditReplayService;
+import com.kangyang.start.service.AuditRetentionService;
 import com.kangyang.start.service.BrandService;
 import com.kangyang.start.service.PlatformAuthService;
 import com.kangyang.start.service.PlatformLockEventService;
+import com.kangyang.start.service.MaintenanceJobOverviewService;
+import com.kangyang.start.service.OccupancySnapshotService;
 import com.kangyang.start.service.PlatformTenantService;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -49,19 +53,37 @@ public class PlatformController {
     private final SubscriptionSweeper subscriptionSweeper;
     private final LoginGuard loginGuard;
     private final BrandService brandService;
+    private final com.kangyang.core.audit.DroppedAuditStore droppedAuditStore;
+    private final AuditReplayService auditReplayService;
+    private final com.kangyang.core.audit.AuditReadDaySweeper auditReadDaySweeper;
+    private final MaintenanceJobOverviewService maintenanceJobOverviewService;
+    private final OccupancySnapshotService occupancySnapshotService;
+    private final AuditRetentionService auditRetentionService;
 
     public PlatformController(PlatformAuthService platformAuthService,
                               PlatformTenantService platformTenantService,
                               PlatformLockEventService platformLockEventService,
                               SubscriptionSweeper subscriptionSweeper,
                               LoginGuard loginGuard,
-                              BrandService brandService) {
+                              BrandService brandService,
+                              com.kangyang.core.audit.DroppedAuditStore droppedAuditStore,
+                              AuditReplayService auditReplayService,
+                              com.kangyang.core.audit.AuditReadDaySweeper auditReadDaySweeper,
+                              MaintenanceJobOverviewService maintenanceJobOverviewService,
+                              OccupancySnapshotService occupancySnapshotService,
+                              AuditRetentionService auditRetentionService) {
         this.platformAuthService = platformAuthService;
         this.platformTenantService = platformTenantService;
         this.platformLockEventService = platformLockEventService;
         this.subscriptionSweeper = subscriptionSweeper;
         this.loginGuard = loginGuard;
         this.brandService = brandService;
+        this.droppedAuditStore = droppedAuditStore;
+        this.auditReplayService = auditReplayService;
+        this.auditReadDaySweeper = auditReadDaySweeper;
+        this.maintenanceJobOverviewService = maintenanceJobOverviewService;
+        this.occupancySnapshotService = occupancySnapshotService;
+        this.auditRetentionService = auditRetentionService;
     }
 
     @PostMapping("/auth/login")
@@ -146,7 +168,7 @@ public class PlatformController {
 
     /** 权益快照：套餐 + 有效覆盖 + 最终功能集，与拦截器同一口径。 */
     @GetMapping("/tenants/{id}/entitlements")
-    @Audit(action = "platform.tenant.entitlements", module = "platform", resourceType = "tenant", resourceIdArg = 0)
+    // v5.87：不挂 @Audit —— 读路径点一次写一行，实测该 action 已在审计表 2,186 行（这是「谁刷新了清单」，不是「谁改了什么」）
     public ApiResult<Map<String, Object>> entitlements(@PathVariable long id) {
         return ApiResult.ok(platformTenantService.entitlements(id));
     }
@@ -298,6 +320,29 @@ public class PlatformController {
     }
 
     /**
+     * 审计落盘兜底（v5.71）：{@code audit_logs} 写不进去的那些记录，被追加在本地 JSON Lines 里，这里读条数与最近几行。
+     *
+     * <p>不写审计：它本身就是「审计写不进库」时的旁观窗口，写进去只会不停触发同一条失败路径，
+     * 把真正的告警刷掉。</p>
+     */
+    @GetMapping("/audit-dropped")
+    public ApiResult<Map<String, Object>> auditDropped(@RequestParam(defaultValue = "5") int recent) {
+        return ApiResult.ok(droppedAuditStore.stats(recent));
+    }
+
+    /**
+     * 审计落盘的人工回灌（v5.77）：把写库失败时落到 JSONL 的审计补写进 {@code audit_logs}。
+     *
+     * <p>不自动回灌：落盘行没有唯一键，自动重放会重复；这里按 {@code (trace_id, action)} 判重，
+     * 已存在的行跳过并归档。{@code dryRun=true} 只看条数、不动库也不动文件。</p>
+     */
+    @PostMapping("/audit-dropped/replay")
+    @Audit(action = "platform.audit.replay", module = "platform", resourceType = "audit_dropped")
+    public ApiResult<Map<String, Object>> auditDroppedReplay(@RequestParam(defaultValue = "false") boolean dryRun) {
+        return ApiResult.ok(auditReplayService.replay(dryRun));
+    }
+
+    /**
      * 死语境视图（v4.7）：哪些「已被停用 / 已过期 / 已删除 / 已不存在」的机构，审计台上还留着指向它的操作记录。
      *
      * <p>不写审计：它是翻页时的辅助汇总，写进去每分钟几十条 `platform.audit.dead_summary`，
@@ -309,11 +354,97 @@ public class PlatformController {
     }
 
     /**
+     * 维护任务总览（v5.93）：三个 cron 的开关、周期、周期键、判据与「最近一次真的跑了没有」，全部只读。
+     *
+     * <p>不挂 {@code @Audit}：这一屏会被反复刷新（同 v5.6 台账的理由，写进去只会自己制造噪声）。
+     * 它要回答的问题是「不登机器、不看 yml，怎么知道今晚快照记没记、清扫开没开」——数据只有两处来源：
+     * 启动时读到的配置 + {@code audit_logs} 里该任务的最近一条痕；没有痕就回 {@code lastRun=null}，
+     * 不拿 cron 倒推一个「本该跑过」的时间填上去。</p>
+     */
+    @GetMapping("/maintenance/jobs")
+    public ApiResult<Map<String, Object>> maintenanceJobs() {
+        return ApiResult.ok(maintenanceJobOverviewService.overview());
+    }
+
+    /**
+     * 审计到期只读台账（v5.98）：每年多少行会到期、现在过期多少、最早最晚到期日、表占多大——<b>只统计，不删</b>。
+     *
+     * <p>每条审计都带 {@code retain_until = created_at + 6 年}，可到期后怎么处置一直没定（AGENTS 规则 116：
+     * 删真审计须单独立规矩并经用户批准）。没有这一屏，「要不要清理、从哪一年开始清」只能靠猜；
+     * 有了它，讨论至少建立在实测数字上。响应里带一句 {@code deletionPolicy}，把这条口径写在接口本身，
+     * 免得后来的人以为这里只差一个 {@code DELETE}。</p>
+     *
+     * <p>不挂 {@code @Audit}：这一屏会被反复刷新（同 v5.6 台账、v5.93 总览的理由）。</p>
+     */
+    @GetMapping("/audit-retention")
+    public ApiResult<Map<String, Object>> auditRetention() {
+        return ApiResult.ok(auditRetentionService.report());
+    }
+
+    /**
+     * 审计到期处置的「批次预演」（v6.4，只读）：这一批会归档多少行、ID 区间、由哪些动作构成、粗估多大，
+     * <b>不写文件、不删一行</b>。
+     *
+     * <p>规矩还没立（AGENTS 规则 116），但「要批准一个删除，先得看清会删掉哪一批」——所以先把边界算出来，
+     * 删除入口继续不存在。三个口径（只取已到期、一次只算一批、先归档校验再删）写在响应 {@code guards} 里。</p>
+     *
+     * <p>{@code maxRows} 只接受 1..50000：给 0 或负数等于「删 0 行」这种假动作，给 100 万等于
+     * 「一把删光」——两种都不该被这个端点默默接受，直接 400 让人把边界写清楚。</p>
+     *
+     * <p>不挂 {@code @Audit}：同台账，会被反复调（含边看边改 maxRows）。</p>
+     */
+    @GetMapping("/audit-retention/purge-plan")
+    public ApiResult<Map<String, Object>> auditRetentionPurgePlan(
+            @RequestParam(name = "maxRows", defaultValue = "5000") int maxRows) {
+        if (maxRows < 1 || maxRows > 50000) {
+            throw new BizException(ErrorCode.PARAM_INVALID,
+                    "maxRows 须在 1..50000 之间（收到 " + maxRows + "）：一次只预演一批");
+        }
+        return ApiResult.ok(auditRetentionService.purgePlan(maxRows));
+    }
+
+    /**
+     * 手动跑一次读路径标记清扫（v5.89）。定时任务每天 03:10 跑，运维在「要腾空间、或刚改完保留天数」时用它。
+     *
+     * <p>只删 {@code audit_read_day} 的老行，不碰 {@code audit_logs}。幂等：没有老行时 {@code purged=0}。
+     * 写审计 {@code platform.maintenance.purgeReadDay}——这是**写类**动作，不去重。v5.96 起摘要进 {@code after_digest}
+ * （{@code after="#result.data"}，落 {@code {purged, retainDays, keepFrom}}）。</p>
+     */
+    @PostMapping("/maintenance/purge-read-day")
+    @Audit(action = "platform.maintenance.purgeReadDay", module = "platform", resourceType = "audit_read_day",
+                    after = "#result.data")
+    public ApiResult<com.kangyang.core.audit.AuditReadDaySweeper.Report> purgeReadDay() {
+        return ApiResult.ok(auditReadDaySweeper.purge());
+    }
+
+    /**
+     * 手动把所有正常租户的「今天」在住/床位快照记一遍（v5.95）。
+     *
+     * <p>另外两个 cron 都有平台手动入口（订阅清扫、标记清扫），在住快照此前只有租户侧
+     * {@code POST /reports/occupancy/snapshot}（要在某个租户语境里、只覆盖该租户与本人数据范围）。
+     * 运维刚补录了床位或调了归属、想让今天的快照立刻跟上时，没法从平台侧一次做全量——这个端点补上。</p>
+     *
+     * <p><b>不接单活锁、也不查「今天跑过没有」</b>：手动的语义是「现在再记一次」，被「今天已执行过」挡住就点不动了。
+     * 幂等交给 {@code on duplicate key update}：同一天同一院区原地更新，不会多出行来；
+     * 与 23:55 的 cron 撞上也只是重算一遍同样的真实状态。</p>
+     *
+     * <p>写审计 {@code platform.maintenance.snapshotOccupancy}（写类动作，不去重），摘要落 {@code after_digest}
+ * （v5.96：{@code after="#result.data"}，即 {@code {date, tenants, written}}）。</p>
+     */
+    @PostMapping("/maintenance/snapshot-occupancy")
+    @Audit(action = "platform.maintenance.snapshotOccupancy", module = "platform", resourceType = "occupancy_snapshot",
+                    after = "#result.data")
+    public ApiResult<java.util.Map<String, Object>> snapshotOccupancy() {
+        return ApiResult.ok(occupancySnapshotService.recordAllTenants(java.time.LocalDate.now()));
+    }
+
+    /**
      * 手动跑一次订阅到期清扫。定时任务按小时跑，运维在「刚给某家机构改完到期日、想立刻看到过期落地」时用它，
      * 免得等下一轮。清扫幂等，重复调不会重复迁移。
      */
     @PostMapping("/maintenance/sweep-subscriptions")
-    @Audit(action = "platform.maintenance.sweep", module = "platform", resourceType = "subscription")
+    @Audit(action = "platform.maintenance.sweep", module = "platform", resourceType = "subscription",
+                    after = "#result.data")
     public ApiResult<SubscriptionSweeper.Report> sweepSubscriptions() {
         return ApiResult.ok(subscriptionSweeper.sweep());
     }

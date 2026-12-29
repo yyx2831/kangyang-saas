@@ -468,7 +468,7 @@ const brandPreviewing = ref(false)
 const brandTenant = ref<TenantRow | null>(null)
 const brandCfg = ref<BrandConfig | null>(null)
 const brandPreview = ref<BrandPreview | null>(null)
-const brandPrimary = ref('#2F6FED')
+const brandPrimary = ref('#C2410C')
 const brandName = ref('')
 const brandWelcome = ref('')
 const brandSubtitle = ref('')
@@ -1080,7 +1080,7 @@ onMounted(load)
           <el-form-item label="主色">
             <div class="ky-brand-color-row">
               <el-color-picker :model-value="brandPrimary" @update:model-value="onPrimaryPick" />
-              <el-input v-model="brandPrimary" class="ky-brand-hex" maxlength="7" placeholder="#2F6FED" />
+              <el-input v-model="brandPrimary" class="ky-brand-hex" maxlength="7" placeholder="#C2410C" />
               <span class="ky-brand-hint">其余 7 个色阶（light3…dark2）由服务端派生，不手填</span>
             </div>
           </el-form-item>

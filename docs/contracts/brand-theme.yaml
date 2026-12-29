@@ -294,7 +294,7 @@ components:
         primary:
           type: string
           description: 品牌主色 hex（#RRGGBB，大写归一）
-          example: '#2F6FED'
+          example: '#C2410C'
         onPrimary:
           type: string
           description: 主色上的文字色，按对比度自动选 #FFFFFF 或 #1F2733（只读）
@@ -402,7 +402,7 @@ components:
         warnings:
           type: array
           items: { type: string }
-          description: 人话提示（如「品牌色对比度 3.1:1 未达 4.5:1，已回退为 #2F6FED」）
+          description: 人话提示（如「品牌色对比度 3.1:1 未达 4.5:1，已回退为 #C2410C」）
     BrandUpdateCmd:
       type: object
       description: 平台侧可写字段；PUT 与 preview 共用，校验器只有一份

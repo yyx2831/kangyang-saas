@@ -19,7 +19,9 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # audit-dropped（v5.75）：审计落盘条数的只读出口，503 表示还有没回灌的审计。
+        # 刻意不进 health：Boot 4 默认组是所有指标的并集，加进去会把 /actuator/health 拖成 503。
+        include: health,info,audit-dropped
 
 mybatis-plus:
   configuration:
@@ -35,6 +37,12 @@ mybatis-plus:
 kangyang:
   audit:
     retain-years: 6
+    # 审计写库失败时的落盘兜底（v5.71）：JSON Lines，一行一条；超 8MB 滚成 .1
+    dropped-file: ${KANGYANG_AUDIT_DROPPED_FILE:logs/audit-dropped.jsonl}
+    # 读路径去重标记的保留清扫（v5.89）：只删 audit_read_day 的老行，不碰 audit_logs
+    read-day-retain-days: ${KANGYANG_READ_DAY_RETAIN_DAYS:30}
+    read-day-purge-enabled: ${KANGYANG_READ_DAY_PURGE_ENABLED:true}
+    read-day-purge-cron: "0 10 3 * * *"
   subscription:
     # 到期清扫：每小时第 5 分钟把 ACTIVE/GRACE 的到期订阅落成表内状态（EXPIRED），可关
     sweep-enabled: ${KANGYANG_SWEEP_ENABLED:true}

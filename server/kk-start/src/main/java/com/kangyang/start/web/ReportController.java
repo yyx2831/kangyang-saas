@@ -47,7 +47,7 @@ public class ReportController {
 
     @GetMapping("/campus-overview")
     @RequiresPerm("data.bed.manage")
-    @Audit(action = "report.campus", module = "data", resourceType = "report")
+    @Audit(action = "report.campus", module = "data", resourceType = "report", dedupeDaily = true)
     public ApiResult<Map<String, Object>> campusOverview(@RequestParam(required = false) String from,
                                                          @RequestParam(required = false) String to) {
         return ApiResult.ok(reportService.campusOverview(from, to));
@@ -56,7 +56,7 @@ public class ReportController {
     /** 趋势：按日/周分桶的在住曲线与任务完成率，from/to 必填、groupBy 只支持 DAY/WEEK */
     @GetMapping("/campus-trend")
     @RequiresPerm("data.bed.manage")
-    @Audit(action = "report.campus.trend", module = "data", resourceType = "report")
+    // v5.87：不挂 @Audit —— 读路径点一次写一行，实测该 action 已在审计表 2,911 行（这是「谁刷新了清单」，不是「谁改了什么」）
     public ApiResult<Map<String, Object>> campusTrend(@RequestParam(required = false) String from,
                                                       @RequestParam(required = false) String to,
                                                       @RequestParam(required = false) String groupBy,
@@ -67,7 +67,7 @@ public class ReportController {
     /** CSV 导出：与页面同一份聚合结果，UTF-8 带 BOM，Excel 双击即可打开 */
     @GetMapping("/campus-overview/export")
     @RequiresPerm("data.bed.manage")
-    @Audit(action = "report.campus.export", module = "data", resourceType = "report")
+    @Audit(action = "report.campus.export", module = "data", resourceType = "report", dedupeDaily = true)
     public ResponseEntity<byte[]> exportCampusOverview(@RequestParam(required = false) String from,
                                                        @RequestParam(required = false) String to) {
         String csv = reportService.campusOverviewCsv(from, to);
@@ -82,7 +82,7 @@ public class ReportController {
     /** 趋势 CSV 导出（v4.5）：竖表，一行 = 一个桶 × 一个范围（合计行 + 每个院区） */
     @GetMapping("/campus-trend/export")
     @RequiresPerm("data.bed.manage")
-    @Audit(action = "report.campus.trend.export", module = "data", resourceType = "report")
+    @Audit(action = "report.campus.trend.export", module = "data", resourceType = "report", dedupeDaily = true)
     public ResponseEntity<byte[]> exportCampusTrend(@RequestParam(required = false) String from,
                                                     @RequestParam(required = false) String to,
                                                     @RequestParam(required = false) String groupBy,

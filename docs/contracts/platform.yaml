@@ -69,6 +69,102 @@ info:
       手动：`POST /api/v1/platform/maintenance/sweep-subscriptions`，幂等（连续调用第二次 `changed=false`）。
     - GRACE 状态下的权益判定：看 `grace_until`（为空时退 `end_at`），不看 `end_at`；ACTIVE 才用 `end_at` 卡。
 
+    读路径审计标记的保留清扫（v5.89）：
+    - `audit_read_day` 是读端点「某账号某天某动作已记过」的去重标记，不是审计数据；跨天后 `day` 已换，老行只剩占空间。
+    - 因此它**不跟** `audit_logs` 的 `retain-years`（6 年）走，默认留 `read-day-retain-days`（30）天。
+    - 删除条件 `day < 今天 - 30 天`：`keepFrom` 当天本身保留（最近 30 天含今天）。少写等号会删掉当天标记，
+      等于当晚之后所有读动作又各写一条审计——这是这张表最容易犯的错。
+    - 定时：`kangyang.audit.read-day-purge-cron`（默认 `0 10 3 * * *`）+ `read-day-purge-enabled`（默认 true）；
+      手动：`POST /api/v1/platform/maintenance/purge-read-day`，幂等（无老行时 `purged=0`）。
+    - **只删标记表，不碰 `audit_logs`**：删真审计要单独立规矩，不夹带在「顺手清理」里。
+
+    系统任务的审计痕迹（v5.90）：
+    - 定时任务没有请求上下文，`@Audit` 挂不上去，cron 跑的事在 `audit_logs` 里原本**一行都没有**（只有 stdout 的 log）。
+    - 统一由 `SystemAuditWriter` 写，字段口径写死在调用侧不用传：`tenant_id=0`、`operator_id=0`、
+      `operator_name="system-job"`、`user_agent="cron"`、`ip=null`、`trace_id=null`。`0` 与切面里「未登录」共用，
+      查询侧不引入新语义；`operatorName` 是审计页「操作人」列上唯一能认出「这不是人干的」的标记。
+    - 动作名 `platform.maintenance.autoPurgeReadDay`（读路径标记清扫）：`resource_type=audit_read_day`、
+      `resource_id` 放**实例名**、`after_digest` 放 `{purged, retainDays, keepFrom, instance}`；成功写 `SUCCESS`、失败写 `ERROR`。
+    - **每轮都写**，包括 `purged=0`。这条痕回答的是「任务活着没有」，如果只在删到行时才写，表里就只剩出过事的那几天，
+      反而看不出任务停摆。
+    - 写库失败同样落 `audit-dropped.jsonl`（字段与表同名，回灌不用猜语义）。
+
+    定时任务的单活（v5.91）：
+    - v5.90 时两个实例各跑各的 cron，于是一天两条痕——单看哪条都合理，合起来答不上「今天到底跑了几次」。这一版收掉。
+    - 两层判据叠在一起，缺一层都不够：
+      ① **会话锁** `GET_LOCK("kangyang.job.audit-read-day:<yyyy-MM-dd>", 0)`（{@code JobLease}）：**不等锁**，拿不到就跳过。
+         不等是刻意的——排队等锁会让第二个实例在第一个跑完之后再做一遍，等于没解决。
+      ② **周期去重**：抢到锁后再查「今天有没有 SUCCESS 痕」（`audit_logs ... created_at >= curdate()`），有就跳过。
+         这一层挡的是「时钟差几秒、前一台已跑完、后一台才触发」——那种情况锁已经放掉了，只有痕能回答。
+    - 周期键与「今天」都取**库的** `curdate()`，不用应用时钟：两实例主机时间可能差几分钟，而「今天」该由唯一事实源回答。
+    - 锁名带日期，于是某条连接泄漏没释放锁也只挡住那一天，第二天自动换新锁名。
+    - 结果：**一天一条痕，只由真正执行的那台写**；跳过的实例只打一行 info（`另一实例正在执行` / `今天已执行过`），不写痕。
+    - 只用 MySQL：`GET_LOCK` 是会话级命名锁，换 PostgreSQL 要改 `pg_try_advisory_lock` 或租约表——这是有意选的零迁移方案，不是通用写法。
+    - 覆盖范围（v5.92 起**三个 cron 全接**）：
+      | 任务 | 周期键 | 判据 | 痕 |
+      |---|---|---|---|
+      | 读路径标记清扫（03:10） | 天 | 锁 + 今日痕 | `platform.maintenance.autoPurgeReadDay`（每天一条） |
+      | 在住快照（23:55） | 天 | 锁 + 今日痕 | `platform.maintenance.autoOccupancySnapshot`（每天一条） |
+      | 订阅清扫（每小时第 5 分） | 小时 | **只有锁** | `platform.maintenance.autoSweepSubscriptions`（仅 `changed=true` 或 ERROR 才写） |
+    - 订阅清扫为什么只有锁这一层：它的痕是按「有改动」才写的，没改动就没有痕可当「这小时跑过」的判据。时钟差几秒的窗口里两台都跑，任务幂等、最多多一条痕；要堵死就得给「无改动」也留周期标记，等于每小时一行噪声，不值。
+    - 快照为什么每轮都写：快照的价值是「连续」，缺一天趋势要退回流水反推，所以「今晚跑没跑」必须能查；订阅清扫的产出会体现在订阅状态上，没改动本来就没话要说。
+
+    维护任务总览（v5.93）：
+    - 三个 cron 在 v5.89–v5.92 都变成「单活 + 留痕」，但「开没开、几点跑、判据是什么、最近真跑过没有」还散在 yml 与环境变量里。这一版把它们摆到 `GET /api/v1/platform/maintenance/jobs`。
+    - 数据来源只有两处：启动时读到的配置（`enabled` / `cron`）+ 各自 `traceAction` 在 `audit_logs` 里的**最近一条**痕。不缓存、不落库。
+    - `lastRun` **只认痕**：没有痕就回 `null`，绝不拿「本该几点跑」倒推一个时间填进去。最需要区分的就是「跑过但没留痕」（订阅清扫无改动）与「压根没跑」这两种状态，倒推会把前者伪装成后者的反面。
+    - 端点不挂 `@Audit`：这一屏会被反复刷新，写审计等于自己制造噪声（同 v5.6 台账的理由）。
+    - 固定三项、顺序固定（订阅清扫 → 在住快照 → 读标记清扫），前端照序渲染即可；`retainDays` 只有读标记清扫带。
+
+    总览的汇总头（v6.0）：
+    - 三行要人自己扫，先给一句 `summary`：`jobs` / `enabled` / `staleCount` / `unknownCount` / `oldestRunAt`。
+    - `staleCount` 只数 `true`，`unknownCount` 数 `null`（`on-change` 或没有痕，本来就不该判）：`staleCount=0` 不等于「都正常」，把「不知道」并进「正常」正是 v5.94 三态口径一直在防的事。
+    - `oldestRunAt` 取三行 `at` 里最早那个；同格式定长，字典序即时间序，不解析成时间；三行都没痕时回 `null`。
+
+    总览的「晚了几小时」（v5.99）：
+    - `stale` 只有真/假，看到红点的人不知道是晚了 3 小时还是三天。补 `staleHours`（距上次痕的小时数，一位小数）。
+    - 只在 `stale=true` 时给值：`false` 回 0 会被读成「刚好赶上」，`null` 回 -1 会被当成真数值用——两种都等于把「不知道」写成「知道」。
+    - 与 `stale` 用同一对 `lastAt` / `dbNow` 重算，不另取一次 `now()`，否则会冒出「该跑了但只晚 1 小时」这种自相矛盾的输出。
+
+    审计到期处置的批次预演（v6.4）：
+    - 缺口：v5.98 把「到期有多少行、哪年开始到期、表多大」摆出来了，可「要不要删、删哪一批」还是空的——规矩没立，删除入口不存在。
+    - 做法：`GET /api/v1/platform/audit-retention/purge-plan?maxRows=5000` 只算**这一批的边界**：会归档多少行、ID 从哪到哪、由哪些动作构成、粗估多大；**不写文件、不删一行**，`executable` 恒 `false`。
+    - 口径五条写在响应 `guards`：① 只取 `retain_until < 今天`；② 一次只算一批（下一批重新预演，不在同一件事里连删）；③ 先归档并校验通过（行数相等、**每条 id 都落在归档里**）才允许删；④ 删除须显式批次号确认，不接受「删除全部」；⑤ 删除动作本身写 `platform.audit.purge` 痕，带批次号、ID 区间与行数。
+    - **`idFrom`／`idTo` 只是这一批的「外包区间」（v7.17）**：按 id 升序取前 N 条，两头的 id 之间可能夹着未到期或不在本批的行（别的动作同 id 段、或 retain_until 刚好在今天）。所以删除只许**按本批 id 清单逐条**，**禁止按区间（`between idFrom and idTo`）删**——照区间删会把缝隙里没到期的审计一起带走。
+    - `maxRows` 越界（< 1 或 > 50000）直接 400：0 是「删 0 行」的假动作、100 万是「一把删光」，都该让人把边界写清楚。
+    - 不挂 `@Audit`（会被反复调，含边看边改 maxRows）；`estBytes` 是粗估（表均字节 × 本批行数），只用来判断「这一批值不值得单独归档」。
+
+    审计到期只读台账（v5.98）：
+    - 缺口：每条审计都带 `retain_until = created_at + 6 年`，可到期后怎么处置一直没定，也没有任何观测——「要不要清、从哪一年开始清」只能靠猜。
+    - 做法：`GET /api/v1/platform/audit-retention` 一次聚合给出总量、已过期、30 天内到期、最早/最晚到期日、最早一条痕的时间、按年分布与表大小；**只统计、不删一行**。
+    - 口径写在响应里：`deletionPolicy`。删真审计是会不可挽回的动作，须单独立规矩并经用户批准（同 AGENTS 规则 116）。
+    - 不挂 `@Audit`（这一屏会被反复刷新）；`tableBytes` 取不到就回 0，不让整屏 500——大小只是参考，不是判据。
+
+    手动痕进总览（v5.97）：
+    - 缺口：v5.95 给三个任务都补了手动入口，可 `GET /maintenance/jobs` 只查 cron 痕（`traceAction`）。运维刚按完按钮回头看总览，看到的仍是昨晚 cron 那条、或者是 `null`——手动那一趟白跑。
+    - 做法：每个任务多回一个 `manualAction`，`lastRun` 改为在「cron 痕」与「手动痕」里取最新一条，并回 `trigger`（`cron` / `manual`）说明是谁触发的。`detail` 仍是 `after_digest` 原文（v5.96 起手动写端点也有摘要），所以「刚点了什么」在总览上就能看到。
+    - 手动痕的 `instance` 为 `null`：平台入口是实例内的操作，痕上没有实例号，这里如实回 null，不编一个。
+    - 连带改口径：`stale`（该跑而没跑）也按这条最新痕判——人手动补跑过就算跑过，不算「该跑没跑」；`on-change` 任务与无痕任务仍恒 `null`。
+
+    审计摘要（v5.96）：
+    - 缺口：`@Audit` 只记「谁、何时、对什么、成没成」，不记「这一次产生了什么」。三个平台维护写端点的痕在 v5.89–v5.95 里 `after_digest` 一律 `null`——审计答得了「有人按过」，答不了「删了几行、记了几个租户几行」。
+    - 做法：注解加 `after`（SpEL 表达式，`#result` 是返回值，**只在成功返回后求值**）。三个端点标 `after = "#result.data"`，摘要落 `after_digest`：
+      - `/maintenance/purge-read-day` → `{purged, retainDays, keepFrom}`
+      - `/maintenance/snapshot-occupancy` → `{date, tenants, written}`
+      - `/maintenance/sweep-subscriptions` → `{toGrace, toExpired, tenantsExpired, tenantsGraceExtended}`
+    - 摘要形状固定：接受 `Map` 或 Java record（按组件名取值）；值只留数字、字符串、布尔、null，日期时间转 ISO 字符串。**列表与嵌套对象跳过**——`tenantIds` 就不进摘要；订阅清扫的 `changed` 是 record 上的方法而不是组件，所以也不在摘要里（要看动没动，四个计数相加即可）。
+    - 求值失败、类型不认识、序列化后超 800 字符，一律**不落摘要**（这一行照写，只是没有摘要）：审计留痕不能把一件已经成功的业务反过来打成 500。
+    - 其余端点一律不标 `after`，行为与 v5.95 及以前完全一致（摘要仍为 `null`）。
+    手动入口补齐（v5.95）：
+    - 三个 cron 至此都有平台手动入口：`/maintenance/sweep-subscriptions`（v3.3）、`/maintenance/purge-read-day`（v5.89）、`/maintenance/snapshot-occupancy`（v5.95）。
+    - 在住快照此前只有租户侧端点——运维刚补录床位或调了归属、想让今天的快照立刻跟上时，得钻到某个租户语境里、还只能覆盖那一个租户和本人数据范围。平台侧补上「一次做全量」。
+    - 手动触发与定时任务分工清晰：**定时任务要单活 + 留痕**（一天一条、只由执行者写），**手动触发不要单活、也不查今日痕**——手动的语义是「现在再记一次」，被「今天已执行过」挡住就点不动了。幂等由 `on duplicate key update` 兜（同日同院区原地更新），与 23:55 的 cron 撞上也只是重算一遍同样的真实状态。
+
+    预计下次与超期标记（v5.94）：
+    - `nextExpected` 用 cron 现算，**与 `lastRun` 分成两个字段**：预计是预测、痕迹是事实，混进一个字段就等于允许预测冒充事实。cron 配错只让这一项回 `null`，其余项和 `cron` 原文照常显示——运维要的是看得见哪里配错了，不是一个 500。
+    - `stale` 只在 `every-run` 且**真有痕**时判：痕旧过两个周期（hour → 2 小时、day → 48 小时）为 `true`。宽限给两个周期而不是「过点即红」：错过一轮常常只是时钟差或那一轮正在跑，连续错过才值得人来看。
+    - `on-change` 恒 `null`、无痕恒 `null`——「不知道」就写 `null`，不写 `false`。这与 v5.93「没痕不按 cron 倒推」是同一条纪律的两面。
+
     审计日志（v3.3）：
     - 复用既有 `audit_logs`，平台动作写入时 `tenant_id=0`；查询固定 `where tenant_id = 0`，
       所以平台页面上看不到租户业务动作（那些行 `tenant_id>0`），这是通道隔离的延伸。
@@ -1023,6 +1119,71 @@ paths:
                       data:
                         $ref: '#/components/schemas/AuditDeadSummary'
 
+  /api/v1/platform/audit-dropped:
+    get:
+      tags: [platform-audit]
+      summary: 审计落盘兜底统计（写库失败的那些记录落在哪个文件、丢了多少条）
+      description: |
+        v5.71：`audit_logs` 写不进去（表被锁 / DDL 在跑 / 连接断）时，那一条会被追加进本地 JSON Lines
+        （默认 `logs/audit-dropped.jsonl`，配置 `kangyang.audit.dropped-file`），而不是只打一行日志。
+        本接口读**文件**而不是库——库写不进去的时候它也必须能查，否则这个窗口在最需要时失效。
+        本接口**不写审计**：它就是这条失败路径的旁观窗口，写进去只会反复触发同一条失败。
+        只读、不自动回灌：回库会把「库里原本没有」这件事抹掉，且没有幂等键，重放会重复。
+      parameters:
+        - name: recent
+          in: query
+          schema: { type: integer, default: 5, minimum: 0, maximum: 50 }
+          description: 返回最近几行的原文（0 = 只看条数）
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AuditDropped'
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
+
+  /api/v1/platform/audit-dropped/replay:
+    post:
+      tags: [platform-audit]
+      summary: 人工回灌落盘的审计记录（把没进库的补进 audit_logs）
+      description: |
+        v5.77：把 `logs/audit-dropped.jsonl` 里那些「写库失败落下来」的记录补写进 `audit_logs`，
+        让审计不留永久缺口。**只由人触发**，不做自动重放：落盘行没有唯一键，自动重放会重复。
+        幂等判据 `(trace_id, action)`：库里已有 → 视为已入库、跳过并归档；没有 trace 的行无法判重，
+        一律不回灌、留在文件里等人工看。
+        处理掉的行（新入库的 + 已存在的）从主文件移出并追加进 `<主文件>.replayed.jsonl`（按
+        `(trace_id, action)` 去重），主文件只留没处理掉的——所以成功回灌后 `lines` 会降到 0，
+        `/actuator/audit-dropped` 随之恢复 200。
+        `created_at` 取落盘行的 `at`（UTC），按系统时区换算；`retain_until` = 该日期 + 6 年
+        （同 `kangyang.audit.retain-years`）。
+        审计动作 `platform.audit.replay`（回灌动作自己写库正常，不会再落盘）。
+      parameters:
+        - name: dryRun
+          in: query
+          schema: { type: boolean, default: false }
+          description: true = 只算不写：不插入、不动文件，用来预演「会补几条、跳过几条」
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AuditReplayResult'
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
+
   /api/v1/platform/maintenance/sweep-subscriptions:
     post:
       tags: [platform-maintenance]
@@ -1044,6 +1205,151 @@ paths:
                     properties:
                       data:
                         $ref: '#/components/schemas/SweepReport'
+
+  /api/v1/platform/maintenance/jobs:
+    get:
+      tags: [platform-maintenance]
+      summary: 维护任务总览（v5.93）
+      description: |
+        三个定时任务的开关、cron、周期键、判据与「最近一次真的跑过没有」，一屏答完，不必登机器看 yml。
+        只读，**不写审计**（同 v5.6 台账：这一屏会被反复刷新）。
+        `lastRun` 只来自 `audit_logs` 里该任务自己的痕；**没有痕就是 `null`**，不按 cron 倒推。
+        固定三项、顺序固定（订阅清扫 → 在住快照 → 读标记清扫）。
+      responses:
+        '200':
+          description: 总览
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          jobs:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/MaintenanceJob'
+                          summary:
+                            type: object
+                            description: 三行的汇总头（v6.0）。`staleCount=0` 不等于「都正常」：`unknownCount` 是「说不清」的项数，必须单列
+                            properties:
+                              jobs: { type: integer, example: 3, description: 任务总数（固定 3；留字段是为了前端不必写死） }
+                              enabled: { type: integer, example: 3, description: 启用中的个数（开关来自配置） }
+                              staleCount: { type: integer, example: 0, description: 只数 stale=true 的个数 }
+                              unknownCount: { type: integer, example: 1, description: 数 stale=null 的个数（on-change 或没有痕，本来就不该判；单列而不并进「正常」） }
+                              oldestRunAt: { type: ['string', 'null'], example: "2026-12-28 22:40:00", description: 三行 at 里最早那个（yyyy-MM-dd HH:mm:ss）；三行都没痕时为 null }
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
+
+  /api/v1/platform/audit-retention:
+    get:
+      tags: [platform-maintenance]
+      summary: 审计到期只读台账（v5.98）
+      description: |
+        把 `audit_logs` 的「保留到什么时候、每年多少行会到期、现在过期多少、表占多大」摆成一屏，**只统计、不删一行**。
+        每条审计的 `retain_until = created_at + retainYears`，到期之后怎么处置尚未定（删真审计须单独立规矩并经用户批准），
+        这个端点先把事实摆出来，响应里的 `deletionPolicy` 就是这条口径本身。
+        **不挂 `@Audit`**：这一屏会被反复刷新，写审计等于自己制造噪声（同 v5.6 台账、v5.93 总览）。
+        数据全部来自库（`audit_logs` + `information_schema.tables`），不读文件、不缓存、不落库。
+      responses:
+        '200':
+          description: 台账
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AuditRetentionReport'
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
+
+  /api/v1/platform/audit-retention/purge-plan:
+    get:
+      tags: [platform-maintenance]
+      summary: 审计到期处置的批次预演（只读，v6.4）
+      description: |
+        算「下一批会归档哪些行」，**不写文件、不删一行**。规矩还没立（删真审计须单独立规矩并经用户批准），
+        但批准一个删除之前先得看清会删掉哪一批——不知道边界就批准，就是盲批。
+        口径五条写在响应 `guards` 里，最要紧的是「一次只算一批」：下一批重新预演再算，不在同一件事里连删。
+        `maxRows` 只接受 1..50000（给 0 等于「删 0 行」的假动作、给 100 万等于「一把删光」，两种都 400）。
+        `estBytes` 是「表均字节 × 本批行数」的粗估，只用来判断这一批值不值得单独归档，不是精确值。
+        **不挂 `@Audit`**：会被反复调（含边看边改 maxRows）。
+      parameters:
+        - name: maxRows
+          in: query
+          required: false
+          schema: { type: integer, default: 5000, minimum: 1, maximum: 50000 }
+          description: 这一批最多算多少行（默认 5000，上限 50000）；越界 400
+      responses:
+        '200':
+          description: 预演结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AuditPurgePlan'
+        '400': { description: maxRows 越界（< 1 或 > 50000） }
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
+
+  /api/v1/platform/maintenance/snapshot-occupancy:
+    post:
+      tags: [platform-maintenance]
+      summary: 手动触发在住快照（v5.95）
+      description: |
+        把所有 `status=1` 租户的**今天**在住/床位快照记一遍，与 23:55 的定时任务走同一段代码
+        （`OccupancySnapshotService#recordAllTenants`），落进去的行不因入口不同而有差别。
+        在此前只有租户侧 `POST /api/v1/reports/occupancy/snapshot`（要在租户语境里、只覆盖该租户与本人数据范围）。
+        **不接单活锁、也不查「今天跑过没有」**：手动的语义是「现在再记一次」，被「今天已执行过」挡住就点不动了；
+        幂等由 `on duplicate key update` 保证（同日同院区原地更新，不会多出行）。
+        审计动作 `platform.maintenance.snapshotOccupancy`（写类动作，不去重）。
+      responses:
+        '200':
+          description: 记录完成
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OccupancySnapshotReport'
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
+
+  /api/v1/platform/maintenance/purge-read-day:
+    post:
+      tags: [platform-maintenance]
+      summary: 手动触发读路径审计标记清扫（v5.89）
+      description: |
+        只删 `audit_read_day`（去重标记）里 `day < 今天 - retainDays` 的行，**不碰 `audit_logs`**。
+        幂等：没有老行时 `purged=0`，不报错。`keepFrom` 是保留起点（含当天），方便对账。
+        审计动作 `platform.maintenance.purgeReadDay`（写类动作，不参与读路径去重）。
+      responses:
+        '200':
+          description: 清扫完成
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResult'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ReadDayPurgeReport'
+        '401': { description: 未登录（平台通道专用） }
+        '403': { description: 用了租户 token }
 
 components:
   schemas:
@@ -1645,6 +1951,131 @@ components:
               nullable: true
               description: 与 tenants.expire_at 一致；空 = 长期有效
 
+    MaintenanceJob:
+      type: object
+      description: 一个定时任务的对外描述（v5.93）
+      properties:
+        code: { type: string, example: occupancy-snapshot, description: 稳定标识（前端与文档引用它，不引用中文名） }
+        name: { type: string, example: 在住快照 }
+        enabled: { type: boolean, example: true, description: 开关（来自配置；关掉时 cron 不注册） }
+        cron: { type: string, example: "0 55 23 * * *", description: 当前**生效**的 cron（来自配置，不是代码常量） }
+        period: { type: string, enum: [day, hour], example: day, description: 单活周期键粒度 }
+        traceAction: { type: string, example: platform.maintenance.autoOccupancySnapshot, description: cron 写痕用的 action（auto*）；`lastRun` 在这一条与 `manualAction` 之间取最新 }
+        manualAction: { type: string, example: platform.maintenance.snapshotOccupancy, description: 同一任务的平台手动入口 action（v5.97；三个任务都有，非 auto*）；手动按过之后 `lastRun` 会指向它、`trigger=manual` }
+        traceMode:
+          type: string
+          enum: [every-run, on-change]
+          example: every-run
+          description: every-run=每轮都写痕（在住快照、读标记清扫）；on-change=只在有改动或失败时写（订阅清扫）
+        note: { type: string, example: 每轮留痕（快照要连续）, description: 判据的一句话说明 }
+        retainDays: { type: integer, example: 30, description: 仅读标记清扫有：标记保留天数（与清扫响应同源） }
+        nextExpected:
+          type: ['string', 'null']
+          example: "2026-12-28 23:55:00"
+          description: 由当前生效 cron 算出的「下次预计触发」（与 lastRun 同为 yyyy-MM-dd HH:mm:ss、库时区）；cron 为空或解析失败回 null，不让整屏 500
+        stale:
+          type: ['boolean', 'null']
+          example: false
+          description: |
+            是否「该跑而没跑」（v5.94）。只在 `every-run` 任务上可能有值，且必须真有痕才判：痕比 `now` 旧过**两个周期**（hour → 2 小时、day → 48 小时）才为 true。
+            `on-change` 任务恒 null（没改动本来就没痕）；无痕任务也恒 null（可能刚部署、还没到点）——不给 false 以免把「不知道」写成「正常」。
+        staleHours:
+          type: ['number', 'null']
+          example: 48.8
+          description: 距上次痕几小时（一位小数，v5.99）：**只在 `stale` 为 true 时有值**；`false` 与 `null` 都回 null——不给 0，免得读成「刚好准点」。与 `stale` 用同一对 `lastAt` / `dbNow` 算，两者不会互相矛盾
+        lastRun:
+          type: ['object', 'null']
+          description: 最近一次痕；**没有痕就是 null**（不按 cron 倒推）
+          properties:
+            at: { type: string, example: "2026-12-28 22:40:00", description: 痕时间（yyyy-MM-dd HH:mm:ss，库时区） }
+            instance: { type: ['string', 'null'], example: node-a, description: 执行它的实例（kangyang.instance.id；空配置时回落 pid@主机名）。**手动入口的痕没有实例号，如实为 null**（v5.97） }
+            trigger:
+              type: string
+              enum: [cron, manual]
+              example: cron
+              description: 这一次是谁触发的（v5.97）：cron=定时任务写的 `traceAction` 痕，manual=平台手动入口写的 `manualAction` 痕
+            result: { type: string, example: SUCCESS, description: SUCCESS / ERROR }
+            detail:
+              type: string
+              example: '{"purged": 0, "instance": "node-a", "keepFrom": "2026-11-28", "retainDays": 30}'
+              description: 痕的 after_digest 原文（JSON 字符串，原样透传，不在服务端二次解析）
+
+
+    AuditRetentionReport:
+      type: object
+      description: 审计到期只读台账（v5.98；只统计，不含任何删除入口）
+      properties:
+        today: { type: string, format: date, example: "2026-12-28", description: 库当天（v7.17 起直接取库的 `curdate()`，不用应用时钟：过期行数是 SQL 用 curdate() 算的，回显走 JVM 时钟就会跨日对不上）；`retain_until < today` 才算过期 }
+        retainYears: { type: integer, example: 6, description: 保留年数（配置 kangyang.audit.retain-years，与写 retain_until 时同一个配置） }
+        total: { type: integer, example: 112036, description: audit_logs 总行数（含全部租户与 system-job 的痕） }
+        expired: { type: integer, example: 0, description: 已过期行数（>0 说明存在到期未处置的痕） }
+        expiringIn30Days: { type: integer, example: 0, description: 未来 30 天内会到期的行数 }
+        firstRetainUntil: { type: ['string', 'null'], format: date, example: "2032-12-26", description: 最早到期日；空表为 null }
+        lastRetainUntil: { type: ['string', 'null'], format: date, example: "2032-12-28", description: 最晚到期日；空表为 null }
+        oldestTraceAt: { type: ['string', 'null'], example: "2026-12-26 16:37:35", description: 最早一条痕的时间（yyyy-MM-dd HH:mm:ss，库时区） }
+        byYear:
+          type: array
+          description: 按 `year(retain_until)` 分组（升序）；各行 `rows` 相加等于 `total`
+          items:
+            type: object
+            properties:
+              year: { type: integer, example: 2032 }
+              rows: { type: integer, example: 112036 }
+        tableBytes: { type: integer, example: 33636352, description: data_length + index_length（字节，不含碎片空间）；取不到回 0 }
+        deletionPolicy: { type: string, example: 只读统计；到期删除须单独立规矩并经用户批准（AGENTS 规则 116）, description: 口径原文，写在接口里免得后来的人以为只差一个 DELETE }
+
+    AuditPurgePlan:
+      type: object
+      description: 审计到期处置的批次预演（v6.4；只算边界，不写文件、不删一行）
+      properties:
+        today: { type: string, format: date, example: "2026-12-29", description: 库当天（v7.17 起取库的 `curdate()`）；`retain_until < today` 才算已到期 }
+        maxRows: { type: integer, example: 5000, description: 本次预演的批量上限（请求参数回显） }
+        eligibleRows: { type: integer, example: 0, description: 库里已到期行总数（retain_until < today） }
+        batchRows: { type: integer, example: 0, description: 这一批的行数（= min(eligibleRows, maxRows)） }
+        idFrom: { type: ['integer', 'null'], example: 116985, description: 这一批的最小 id；batchRows=0 时为 null（不编 0 号 id） }
+        idTo: { type: ['integer', 'null'], example: 116986, description: 这一批的最大 id；batchRows=0 时为 null }
+        oldestExpiredRetainUntil: { type: ['string', 'null'], format: date, example: "2026-12-26", description: 全库最早到期日（不是本批最早）；无到期行为 null }
+        byAction:
+          type: array
+          description: 这一批按 action 分布（最多 10 项，按行数降序）；各行 `rows` 相加等于 batchRows
+          items:
+            type: object
+            properties:
+              action: { type: string, example: smoke.purgePlanA }
+              rows: { type: integer, example: 2 }
+        estBytes: { type: integer, example: 873, description: 粗估占用（表均字节 × batchRows）；只作参考，不是判据 }
+        executable: { type: boolean, example: false, description: 恒 false——本端点没有删除能力 }
+        guards:
+          type: array
+          description: 处置口径五条（原文）；删除入口落地前，这几条就是规矩的骨架
+          items: { type: string }
+        note: { type: string, example: 本端点只预演：不写文件、不删一行（v6.4） }
+        deletionPolicy: { type: string, description: 口径原文「到期删除须先立规矩并单独批准；本版只到预演（AGENTS 规则 116 / 132）」 }
+
+    OccupancySnapshotReport:
+      type: object
+      description: 一次在住快照的记录结果（定时任务日志与手动触发响应同形，v5.95 起对外）
+      properties:
+        date: { type: string, format: date, example: "2026-12-28", description: 记录的是哪一天（固定今天） }
+        tenants: { type: integer, example: 3, description: 实际写入了至少一个院区的租户数（无院区的租户跳过、不计数） }
+        written: { type: integer, example: 5, description: 写入的行数（每院区一行）；重复触发不增行，只原地更新 }
+    ReadDayPurgeReport:
+      type: object
+      description: 一次读路径标记清扫的结果（v5.89）
+      properties:
+        purged:
+          type: integer
+          example: 3
+          description: 本次删除的标记行数（0 = 没有超期行）
+        retainDays:
+          type: integer
+          example: 30
+          description: 实际采用的保留天数（配置小于 1 时按 1 处理）
+        keepFrom:
+          type: string
+          format: date
+          example: "2026-11-28"
+          description: 保留起点（含当天）；`day` 早于它才删
     SweepReport:
       type: object
       description: 一次清扫的结果（定时 Job 日志与手动触发响应同形）
@@ -1689,6 +2120,57 @@ components:
         name: { type: string, nullable: true, example: 二号示范养老机构 }
         state:
           $ref: '#/components/schemas/AuditTargetState'
+
+    AuditDropped:
+      type: object
+      description: 审计落盘兜底统计（v5.71）
+      properties:
+        file:
+          type: string
+          description: 落盘文件的绝对路径
+        appendedInThisProcess:
+          type: integer
+          description: 本进程启动以来成功落盘的条数（与文件里已有的行数不同）
+        exists: { type: boolean }
+        lines:
+          type: integer
+          description: 文件当前行数（一行 = 一条没进库的审计）
+        sizeBytes: { type: integer }
+        recent:
+          type: array
+          description: 最近 N 行原文（JSON 字符串，一条一行；字段名与 audit_logs 表列同名，便于补回）
+          items: { type: string }
+        error: { type: string, description: 读文件失败时的原因（正常不出现） }
+
+    AuditReplayResult:
+      type: object
+      description: 审计人工回灌结果（v5.77）
+      properties:
+        dryRun: { type: boolean, description: 本次是否只预演 }
+        file: { type: string, description: 落盘主文件名（只回文件名，不回本机绝对路径） }
+        replayedFile: { type: string, description: 归档文件名（`<主文件>.replayed.jsonl`） }
+        scanned:
+          type: integer
+          description: 这次扫到多少行
+        inserted:
+          type: integer
+          description: 新写进 audit_logs 的条数（dryRun 时为「预计会写几条」）
+        skippedExisting:
+          type: integer
+          description: 库里已有同 (trace_id, action) → 跳过并归档的条数
+        skippedNoTrace:
+          type: integer
+          description: 没有 traceId 无法判重 → 不回灌、留在文件里的条数
+        failed:
+          type: integer
+          description: 写库失败或查重失败的条数（失败的留在文件里）
+        remainingLines:
+          type: integer
+          description: 回灌后主文件剩余行数（0 = 告警清零）
+        errors:
+          type: array
+          description: 失败原因摘要（便于排查；正常是空数组）
+          items: { type: string }
 
     AuditDeadSummary:
       type: object

@@ -36,14 +36,14 @@ public class RoleController {
 
     @GetMapping
     @RequiresPerm("core.role.manage")
-    @Audit(action = "role.list", module = "core", resourceType = "role")
+    @Audit(action = "role.list", module = "core", resourceType = "role", dedupeDaily = true)
     public ApiResult<List<Role>> list() {
         return ApiResult.ok(roleService.list());
     }
 
     @GetMapping("/{id}")
     @RequiresPerm("core.role.manage")
-    @Audit(action = "role.get", module = "core", resourceType = "role")
+    @Audit(action = "role.get", module = "core", resourceType = "role", dedupeDaily = true)
     public ApiResult<Role> get(@PathVariable long id) {
         return ApiResult.ok(roleService.get(id));
     }
@@ -73,7 +73,7 @@ public class RoleController {
 
     @GetMapping("/{id}/permissions")
     @RequiresPerm("core.role.manage")
-    @Audit(action = "role.perm.list", module = "core", resourceType = "role_permission")
+    @Audit(action = "role.perm.list", module = "core", resourceType = "role_permission", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> permissions(@PathVariable long id) {
         return ApiResult.ok(roleService.permissionsOf(id));
     }
@@ -89,7 +89,7 @@ public class RoleController {
     /** 角色数据范围：类型 + CUSTOM 明细组织 + 可选组织目录（v3.7） */
     @GetMapping("/{id}/scope")
     @RequiresPerm("core.role.manage")
-    @Audit(action = "role.scope.get", module = "core", resourceType = "data_scope_details")
+    @Audit(action = "role.scope.get", module = "core", resourceType = "data_scope_details", dedupeDaily = true)
     public ApiResult<Map<String, Object>> scope(@PathVariable long id) {
         return ApiResult.ok(roleService.scopeOf(id));
     }

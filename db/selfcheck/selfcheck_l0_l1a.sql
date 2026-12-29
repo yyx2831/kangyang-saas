@@ -1,4 +1,4 @@
--- 自检脚本：对应 Flyway V1 (L0) + V2 (L1a) + V3 (L1b)，共 47 张业务表
+-- 自检脚本：对应 Flyway V1 (L0) + V2 (L1a) + V3 (L1b)，共 49 张业务表
 -- 依据：docs/养老康养SaaS全栈技术方案.md §3.5
 -- 用法：mysql -u<user> -p <db> < selfcheck_l0_l1a.sql
 -- 判定：R1/R2/R3/R5/R6 只要有任何一行输出即为失败；R0/R7/R8/R9 是断言行，比对 val 与 expected。
@@ -6,8 +6,8 @@
 
 SET @db = DATABASE();
 
--- R0：表数量断言（L0 31 + L1a 8 + L1b 4 + L1e 1 + v5.3 cache_epochs 1 + v4.6 occupancy_snapshots 1 + v5.60 fee_bills/bill_items 2 = 47，不含 flyway_schema_history）
-SELECT 'R0_table_count' AS rule, COUNT(*) AS val, 47 AS expected
+-- R0：表数量断言（L0 31 + L1a 8 + L1b 4 + L1e 1 + v5.3 cache_epochs 1 + v4.6 occupancy_snapshots 1 + v5.60 fee_bills/bill_items 2 + v5.80 payments 1 + v5.88 audit_read_day 1 = 49，不含 flyway_schema_history）
+SELECT 'R0_table_count' AS rule, COUNT(*) AS val, 49 AS expected
 FROM information_schema.tables
 WHERE table_schema = @db AND table_type = 'BASE TABLE'
   AND table_name <> 'flyway_schema_history';

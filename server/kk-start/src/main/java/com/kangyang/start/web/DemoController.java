@@ -41,7 +41,7 @@ public class DemoController {
     /** 租户表查询：SQL 由插件自动带 tenant_id 条件；并要求权限点 core.user.manage */
     @GetMapping("/users")
     @RequiresPerm("core.user.manage")
-    @Audit(action = "user.list", module = "core", resourceType = "user")
+    @Audit(action = "user.list", module = "core", resourceType = "user", dedupeDaily = true)
     public ApiResult<List<User>> users() {
         return ApiResult.ok(userMapper.selectList(null));
     }
@@ -49,7 +49,7 @@ public class DemoController {
     /** 平台通道：不要求租户标识，查平台级表 plans */
     @GetMapping("/plans")
     @TenantIgnore
-    @Audit(action = "plan.list", module = "core", resourceType = "plan")
+    @Audit(action = "plan.list", module = "core", resourceType = "plan", dedupeDaily = true)
     public ApiResult<List<Map<String, Object>>> plans() {
         return ApiResult.ok(jdbc.queryForList("select id, code, name from plans order by id"));
     }

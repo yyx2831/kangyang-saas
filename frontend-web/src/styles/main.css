@@ -4,7 +4,7 @@
   --ky-ink: #1f2733;
   --ky-muted: #6b7785;
   --ky-line: #e4e7ed;
-  --ky-brand: #2f6fed;
+  --ky-brand: #c2410c;
   --ky-brand-on: #ffffff;
   --ky-radius: 10px;
   --ky-space: 18px;
@@ -136,4 +136,107 @@ body {
 
 :root[data-sidebar-style='thin-line'] .ky-sidebar {
   border-right: 1px solid var(--ky-line);
+}
+
+/* ── v5.65：el-table 统一规范（一处覆盖、全站生效，不碰页面模板） ──
+   1) 主表行高 44 / 表头 48；size="small" 小表 34 / 40（抽屉子表用）
+   2) 表头暖浅底 + 600 字重、13px
+   3) 去掉 border 模式的竖线，只留横向分隔线
+   4) 右对齐列与 .ky-num 用等宽数字（金额/数量能对齐）
+   5) 极浅暖斑马纹 + 整行 hover（页面带 stripe 时生效）
+   6) 圆角与暖色令牌：全部走 --ky-*，暗色只换值不换规则 */
+:root {
+  --ky-table-head-bg: #faf7f2;
+  --ky-table-stripe: #fdfbf8;
+  --ky-table-hover: #f7efe6;
+  --ky-table-font-size: 13px;
+}
+
+:root[data-theme='dark'] {
+  --ky-table-head-bg: #232a33;
+  --ky-table-stripe: #1b212a;
+  --ky-table-hover: #2b323d;
+}
+
+.el-table {
+  --el-table-border-color: var(--ky-line);
+  --el-table-bg-color: var(--ky-card, #fff);
+  --el-table-tr-bg-color: var(--ky-card, #fff);
+  --el-table-header-bg-color: var(--ky-table-head-bg);
+  --el-table-row-hover-bg-color: var(--ky-table-hover);
+  --el-table-text-color: var(--ky-ink);
+  --el-table-header-text-color: var(--ky-ink);
+  font-size: var(--ky-table-font-size);
+  border-radius: var(--ky-radius);
+}
+
+.el-table th.el-table__cell {
+  padding: 12px 0;
+  line-height: 24px;
+  font-weight: 600;
+  font-size: var(--ky-table-font-size);
+}
+
+.el-table td.el-table__cell {
+  padding: 10px 0;
+  line-height: 24px;
+}
+
+.el-table--small th.el-table__cell {
+  padding: 8px 0;
+  line-height: 22px;
+}
+
+.el-table--small td.el-table__cell {
+  padding: 6px 0;
+  line-height: 22px;
+}
+
+/* 3) 只留横线：border 模式下去掉每格竖线，固定列仍靠阴影分隔 */
+.el-table--border .el-table__cell {
+  border-right: none;
+}
+
+.el-table--border::after,
+.el-table--group::after {
+  width: 0;
+}
+
+/* 5) 极浅暖斑马纹（EP 用 --el-fill-color-lighter，所以要压） */
+.el-table .el-table__row--striped > td.el-table__cell,
+.el-table--striped .el-table__body tr.el-table__row--striped td.el-table__cell {
+  background: var(--ky-table-stripe) !important;
+}
+
+/* 5b) 页面模板没写 stripe 也全站生效：按行序兜底（只认主 body 的偶数行；
+   固定列/树形/展开行不适用，那类表必须显式 stripe 才有斑马纹） */
+.el-table__body > tbody > tr:nth-child(even) > td.el-table__cell {
+  background: var(--ky-table-stripe) !important;
+}
+
+/* 行内操作按钮收紧：按钮从 32 收到 28（4 个并排仍会撑高整行，收进「更多」归 UI 批次） */
+.el-table .el-table__cell .el-button {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.el-table .el-table__cell .el-button + .el-button {
+  margin-left: 6px;
+}
+
+/* 4) 等宽数字：右对齐列与 .ky-num */
+.el-table .el-table__cell.is-right,
+.el-table .ky-num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 空状态：留白 + 一句灰字，不摆大图 */
+.el-table__empty-block {
+  min-height: 110px;
+}
+
+.el-table__empty-text {
+  font-size: 13px;
+  color: var(--ky-muted);
 }
